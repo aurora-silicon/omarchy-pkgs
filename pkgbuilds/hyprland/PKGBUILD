@@ -67,18 +67,18 @@ provides=(wayland-compositor)
 _archive="${pkgname^}-$pkgver"
 source=("$_archive.tar.gz::$url/releases/download/v$pkgver/source-v$pkgver.tar.gz"
         software-renderer.patch
-        alpha-only-scanout.patch)
+        alpha-format-fallback.patch)
 sha256sums=('03ad3f5ef152ff44116ffd56fcf808486211ecabf4f0ba567108ee746ba5cd2e'
             '380bb6d61c36d6c68bcccf242131f5b259734e8570ea39b3bc519b9ed137eddd'
-            '0ff868e0c72468c17ee4389898dca20332dc9be01d95a99358e33dd0a003c772')
+            '8d35e55798724a1716a865213af17bba40927fdc2c171a6f0bcbe653b9373a8f')
 
 prepare() {
 	ln -sf hyprland-source "$_archive"
 	cd "$_archive"
 	# Backport of hyprwm/Hyprland#16343; drop once the packaged release includes it
 	patch -Np1 --fuzz=0 -i "$srcdir/software-renderer.patch"
-	# ARGB fallback for scanout planes without XRGB (Apple DCP, macOS 27 firmware); not upstream
-	patch -Np1 --fuzz=0 -i "$srcdir/alpha-only-scanout.patch"
+	# Axxzy's alpha-format fallback (omacom/omarchy-pkgs#3854) for scanout planes without XRGB; not upstream
+	patch -Np1 --fuzz=0 -i "$srcdir/alpha-format-fallback.patch"
 	sed -i -e '/^release:/{n;s/-D/-DCMAKE_SKIP_RPATH=ON -D/}' Makefile
 	sed -i -e '/find_package.glaze/s/7...<8 //' {.,hyprpm,start}/CMakeLists.txt
 }
