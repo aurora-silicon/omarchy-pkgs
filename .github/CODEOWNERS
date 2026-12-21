@@ -14,6 +14,6 @@
 /bin/sign @aurora-silicon/core @RyanTheTide @DjDeveloperr
 /bin/unpublish-packages @aurora-silicon/core @RyanTheTide @DjDeveloperr
 /build/ @aurora-silicon/core @RyanTheTide @DjDeveloperr
-/helpers/artifact-helpers.sh @aurora-silicon/core @RyanTheTide @DjDeveloperr
+/helpers/ @aurora-silicon/core @RyanTheTide @DjDeveloperr
 /pkgbuilds/omarchy-keyring/ @aurora-silicon/core @RyanTheTide @DjDeveloperr
 /systemd/ @aurora-silicon/core @RyanTheTide @DjDeveloperr
