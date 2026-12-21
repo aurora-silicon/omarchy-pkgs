@@ -1,0 +1,19 @@
+# One approval from any owner listed on the last matching line satisfies code-owner review.
+* @aurora-silicon/omarchy @aurora-silicon/core
+
+# Workflows, signing keys and release configuration (and this file) need Core or an Owner.
+/.github/ @aurora-silicon/core @RyanTheTide @DjDeveloperr
+/bin/auto-release @aurora-silicon/core @RyanTheTide @DjDeveloperr
+/bin/build @aurora-silicon/core @RyanTheTide @DjDeveloperr
+/bin/builder-image @aurora-silicon/core @RyanTheTide @DjDeveloperr
+/bin/deploy @aurora-silicon/core @RyanTheTide @DjDeveloperr
+/bin/omarchy-release @aurora-silicon/core @RyanTheTide @DjDeveloperr
+/bin/promote-build @aurora-silicon/core @RyanTheTide @DjDeveloperr
+/bin/publish-artifact @aurora-silicon/core @RyanTheTide @DjDeveloperr
+/bin/release @aurora-silicon/core @RyanTheTide @DjDeveloperr
+/bin/sign @aurora-silicon/core @RyanTheTide @DjDeveloperr
+/bin/unpublish-packages @aurora-silicon/core @RyanTheTide @DjDeveloperr
+/build/ @aurora-silicon/core @RyanTheTide @DjDeveloperr
+/helpers/ @aurora-silicon/core @RyanTheTide @DjDeveloperr
+/pkgbuilds/omarchy-keyring/ @aurora-silicon/core @RyanTheTide @DjDeveloperr
+/systemd/ @aurora-silicon/core @RyanTheTide @DjDeveloperr
