@@ -1,14 +1,18 @@
 # Maintainer: Caleb Maclennan <caleb@alerque.com>
 # Contributor: Aaron Blasko <blaskoazzolaaaron [at] gmail.com>
 #
-# Arch's aquamarine 0.15.1-1 plus one patch, carried on edge for Apple Silicon:
-# re-read a connector's possible CRTCs when rescanning, so a Type-C port the
-# DCP fabric reroutes to another display pipeline gets a CRTC without
-# restarting the compositor. Drop the carry once hyprwm releases the fix.
+# Arch's aquamarine 0.15.1-1 plus two patches, carried on edge for Apple Silicon:
+# - 0001 re-reads a connector's possible CRTCs when rescanning, so a Type-C port
+#   the DCP fabric reroutes to another display pipeline gets a CRTC without
+#   restarting the compositor.
+# - 0002 adds COutputState::setBufferView(), which hyprland's
+#   yuv-direct-scanout.patch needs to let the display scale and convert videos.
+#   Don't drop it while hyprland has that patch.
+# Drop the carry once hyprwm releases both.
 
 pkgname=aquamarine
 pkgver=0.15.1
-pkgrel=1.1
+pkgrel=1.2
 pkgdesc='a very light linux rendering backend library'
 arch=(aarch64)
 url="https://github.com/hyprwm/$pkgname"
@@ -33,13 +37,16 @@ makedepends=(cmake
 provides=("lib$pkgname.so")
 _archive="$pkgname-$pkgver"
 source=("$url/archive/v$pkgver/$_archive.tar.gz"
-        0001-drm-re-read-possible-CRTCs-when-rescanning-connectors.patch)
+        0001-drm-re-read-possible-CRTCs-when-rescanning-connectors.patch
+        0002-drm-allow-scaling-positioning-and-YCbCr-colors.patch)
 sha256sums=('2f9de98c0bd1b7b1b09c576e390a2fef436449762fb334163c414f0c300296f2'
-            '50e9e38ff915b18074dc9b5dd1d07d7f24e340e99f254476d6abe578eece7864')
+            '50e9e38ff915b18074dc9b5dd1d07d7f24e340e99f254476d6abe578eece7864'
+            '9a0812006a942e68f34607985fb5f217a19abf36575ade4dc4c5da5aedac9649')
 
 prepare() {
 	cd "$_archive"
 	patch -Np1 -i ../0001-drm-re-read-possible-CRTCs-when-rescanning-connectors.patch
+	patch -Np1 --fuzz=0 -i ../0002-drm-allow-scaling-positioning-and-YCbCr-colors.patch
 }
 
 build() {
