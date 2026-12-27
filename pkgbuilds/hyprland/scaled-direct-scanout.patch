@@ -1,0 +1,924 @@
+From: DjDeveloperr <hey@djdev.me>
+Subject: [PATCH] scanout: support scaled/positioned direct scanout and subsurface scanout tranches
+
+On fractional-scaled displays (such as 3840x2160 at scale 1.5), fullscreen
+Wayland and Wine-Wayland games frequently present swapchains whose dimensions
+do not match the output mode (e.g. 3326x2160 or 3024x1964 pillarboxed inside
+3840x2160, or 1920x1080 upscaled to 3840x2160), and Wine-Wayland presents
+Vulkan swapchains on a child wl_subsurface over a 1x1 transparent SHM parent
+with wl_surface.set_opaque_region covering the subsurface.
+
+Hyprland 0.56.2 blocks direct scanout in four places for these windows:
+1. CWindow::getSolitaryResource() requires exact parent-sized subsurfaces and
+   an opaque texture format, ignoring wl_surface.set_opaque_region and
+   rejecting letterboxed/pillarboxed subsurfaces over a blank/black parent.
+2. CMonitor::isDSBlocked() rejects any buffer whose pixel size differs from
+   the output mode instead of using Aquamarine's COutputState::setBufferView()
+   for DRM hardware plane scaling, cropping, and black-background positioning.
+3. CLinuxDMABUFFeedbackResource never sends the monitor SCANOUT tranche to
+   subsurfaces created after fullscreen is entered (leaving Mesa WSI on
+   renderer-only compressed modifiers instead of display-scannable modifiers),
+   and resetFormatTable() emits indices from the new table before installing
+   it and cannot resolve monitors for subsurfaces.
+4. CMonitor::attemptDirectScanout() lacks a format/modifier pre-check and
+   dead-buffer check, unconditionally dirties AQ_OUTPUT_STATE_FORMAT on
+   rollback, and uses m_state.test() instead of m_output->test().
+
+Fix all four without modifying any existing public Hyprland header (preserving
+plugin ABI), clear pillarbox/letterbox margins to solid black on composed
+solitary fallback frames, and report ZERO_COPY presentation feedback for
+direct-scanned-out subsurfaces. Requires aquamarine >= 0.15.1-1.2 for
+COutputState::setBufferView().
+
+Signed-off-by: DjDeveloperr <hey@djdev.me>
+
+diff --git a/src/desktop/view/Window.cpp b/src/desktop/view/Window.cpp
+index 8836f73..08aed20 100644
+--- a/src/desktop/view/Window.cpp
++++ b/src/desktop/view/Window.cpp
+@@ -63,6 +63,15 @@
+ #include "../../layout/space/Space.hpp"
+ #include "../../layout/LayoutManager.hpp"
+ #include "../../layout/target/WindowTarget.hpp"
++#include "../../output/ScanoutGeometry.hpp"
++
++static bool isSurfaceOpaqueForScanout(const SP<CWLSurfaceResource>& surf) {
++    if (!surf || !surf->m_current.texture)
++        return false;
++    if (surf->m_current.texture->m_opaque)
++        return true;
++    return Monitor::Scanout::isRegionCoveringSize(surf->m_current.opaque, surf->m_current.size);
++}
+ #include "../../layout/target/WindowGroupTarget.hpp"
+ #include "../../event/EventBus.hpp"
+ 
+@@ -1090,12 +1099,15 @@ bool CWindow::opaque() {
+     if (!solitaryResource || !solitaryResource->m_current.texture)
+         return false;
+ 
++    if (isSurfaceOpaqueForScanout(solitaryResource))
++        return true;
++
+     // TODO: this is wrong
+     const auto EXTENTS = m_xdgSurface->m_surface->m_current.opaque.getExtents();
+     if (EXTENTS.w >= m_xdgSurface->m_surface->m_current.bufferSize.x && EXTENTS.h >= m_xdgSurface->m_surface->m_current.bufferSize.y)
+         return true;
+ 
+-    return solitaryResource->m_current.texture->m_opaque;
++    return false;
+ }
+ 
+ float CWindow::rounding() {
+@@ -1838,21 +1850,55 @@ SP<CWLSurfaceResource> CWindow::getSolitaryResource() {
+     if (popupsCount())
+         return nullptr;
+ 
+-    if (res->m_subsurfaces.size() == 0)
++    if (res->m_subsurfaces.empty())
+         return res;
+ 
+-    if (res->m_subsurfaces.size() >= 1) {
+-        if (!res->hasVisibleSubsurface())
+-            return res;
++    if (!res->hasVisibleSubsurface())
++        return res;
+ 
+-        if (res->m_subsurfaces.size() == 1) {
+-            if (res->m_subsurfaces[0].expired() || res->m_subsurfaces[0]->m_surface.expired())
+-                return nullptr;
+-            auto surf = res->m_subsurfaces[0]->m_surface.lock();
+-            if (!surf || surf->m_subsurfaces.size() != 0 || surf->extends() != res->extends() || !surf->m_current.texture || !surf->m_current.texture->m_opaque)
+-                return nullptr;
++    SP<CWLSubsurfaceResource> visibleSub;
++    for (const auto& weakSub : res->m_subsurfaces) {
++        const auto sub = weakSub.lock();
++        if (!sub || !sub->m_surface)
++            continue;
++        const auto surf = sub->m_surface.lock();
++        if (!surf || surf->m_current.size.x <= 0.0 || surf->m_current.size.y <= 0.0)
++            continue;
++        if (visibleSub)
++            return nullptr;
++        visibleSub = sub;
++    }
++
++    if (!visibleSub)
++        return res;
++
++    if (visibleSub->m_zIndex < 0)
++        return nullptr;
++
++    const auto surf = visibleSub->m_surface.lock();
++    if (!surf || surf->hasVisibleSubsurface() || !isSurfaceOpaqueForScanout(surf))
++        return nullptr;
++
++    const CBox parentBox{{0.0, 0.0}, res->m_current.size};
++    const CBox subBox{visibleSub->m_position, surf->m_current.size};
++
++    // Exact coverage (with 1px fractional-scale rounding tolerance) completely occludes the parent.
++    const bool coversParent = subBox.x >= -1.0 && subBox.y >= -1.0 && subBox.x <= 1.0 && subBox.y <= 1.0 && subBox.x + subBox.width >= parentBox.width - 1.0 &&
++        subBox.y + subBox.height >= parentBox.height - 1.0 && subBox.x + subBox.width <= parentBox.width + 1.0 && subBox.y + subBox.height <= parentBox.height + 1.0;
++
++    if (coversParent)
++        return surf;
++
++    // On a fullscreen window whose parent surface is blank, transparent, or solid black (such as
++    // Wine-Wayland's 1x1 transparent dummy parent around a pillarboxed/letterboxed game subsurface),
++    // the hardware plane's black background matches the parent margin without compositing.
++    const bool isInternalFS =
++        m_self && Fullscreen::controller()->getFullscreenModes(m_self.lock()).internal == Fullscreen::FSMODE_FULLSCREEN;
++    if (isInternalFS && Monitor::Scanout::isSurfaceBlankOrBlack(res.get())) {
++        const bool insideParent =
++            subBox.x >= -1.0 && subBox.y >= -1.0 && subBox.x + subBox.width <= parentBox.width + 1.0 && subBox.y + subBox.height <= parentBox.height + 1.0;
++        if (insideParent)
+             return surf;
+-        }
+     }
+ 
+     return nullptr;
+diff --git a/src/output/Monitor.cpp b/src/output/Monitor.cpp
+index 7c6e4ed..2abf0b3 100644
+--- a/src/output/Monitor.cpp
++++ b/src/output/Monitor.cpp
+@@ -22,7 +22,9 @@
+ #include "../pointer/PointerController.hpp"
+ #include "../managers/eventLoop/EventLoopManager.hpp"
+ #include "../protocols/core/Compositor.hpp"
++#include "../protocols/core/Subcompositor.hpp"
+ #include "../protocols/core/DataDevice.hpp"
++#include "ScanoutGeometry.hpp"
+ #include "../render/Renderer.hpp"
+ #include "../managers/EventManager.hpp"
+ #include "../managers/screenshare/ScreenshareManager.hpp"
+@@ -59,6 +61,7 @@
+ #include <climits>
+ #include <optional>
+ #include <ranges>
++#include <unordered_map>
+ #include <vector>
+ #include <algorithm>
+ 
+@@ -71,6 +74,38 @@ using namespace Desktop::View;
+ using namespace Render::GL;
+ using namespace Monitor;
+ 
++static std::unordered_map<const CMonitor*, WP<CWLSurfaceResource>> g_monitorScanoutSurface;
++
++static bool buildScanoutView(const CMonitor& monitor, const SP<CWLSurfaceResource>& surface, Aquamarine::SOutputBufferView& out) {
++    if (!surface)
++        return false;
++
++    Vector2D subOffset{};
++    bool     isSubsurface = false;
++    if (surface->m_role && surface->m_role->role() == SURFACE_ROLE_SUBSURFACE) {
++        const auto sub = sc<CSubsurfaceRole*>(surface->m_role.get())->m_subsurface.lock();
++        if (!sub)
++            return false;
++        subOffset    = sub->m_position;
++        isSubsurface = true;
++    }
++
++    const Monitor::Scanout::SScanoutGeometryInput input{
++        .bufferSize       = surface->m_current.bufferSize,
++        .surfaceSize      = surface->m_current.size,
++        .subsurfaceOffset = subOffset,
++        .isSubsurface     = isSubsurface,
++        .bufferTransform  = surface->m_current.transform,
++        .bufferScale      = surface->m_current.scale,
++        .hasSourceCrop    = surface->m_current.viewport.hasSource,
++        .sourceCrop       = surface->m_current.viewport.source,
++        .monitorPixelSize = monitor.m_pixelSize,
++        .monitorScale     = monitor.m_scale,
++        .monitorTransform = monitor.m_transform,
++    };
++    return Monitor::Scanout::computeScanoutView(input, out);
++}
++
+ constexpr const char* drmFormatToString(uint32_t drmFormat) {
+     switch (drmFormat) {
+         case DRM_FORMAT_XRGB2101010: return "DRM_FORMAT_XRGB2101010";
+@@ -104,6 +139,7 @@ CMonitor::CMonitor(SP<Aquamarine::IOutput> output_) : m_name(output_->name), m_s
+ }
+ 
+ CMonitor::~CMonitor() {
++    g_monitorScanoutSurface.erase(this);
+     m_events.destroy.emit();
+     if (g_pHyprRenderer && g_pHyprRenderer->glBackend())
+         g_pHyprRenderer->glBackend()->destroyMonitorResources(m_self);
+@@ -1948,14 +1984,29 @@ uint32_t CMonitor::isSolitaryBlocked(bool full) {
+ void CMonitor::recheckSolitary() {
+     m_solitaryClient.reset(); // reset it, if we find one it will be set.
+ 
+-    const auto PWORKSPACE = m_activeWorkspace;
+-    if (!PWORKSPACE)
+-        return;
++    SP<CWLSurfaceResource> targetScanoutSurf;
++    const auto             PWORKSPACE = m_activeWorkspace;
++    if (PWORKSPACE && !isSolitaryBlocked()) {
++        m_solitaryClient = Fullscreen::controller()->getFullscreenWindow(m_self.lock());
+ 
+-    if (isSolitaryBlocked())
+-        return;
++        static auto PDIRECTSCANOUT = CConfigValue<Config::INTEGER>("render:direct_scanout");
++        if (const auto sol = m_solitaryClient.lock(); sol && (*PDIRECTSCANOUT == 1 || (*PDIRECTSCANOUT == 2 && sol->getContentType() == CONTENT_TYPE_GAME)))
++            targetScanoutSurf = sol->getSolitaryResource();
++    }
+ 
+-    m_solitaryClient = Fullscreen::controller()->getFullscreenWindow(m_self.lock());
++    auto                   it       = g_monitorScanoutSurface.find(this);
++    SP<CWLSurfaceResource> prevSurf = it != g_monitorScanoutSurface.end() ? it->second.lock() : nullptr;
++    if (prevSurf != targetScanoutSurf) {
++        if (prevSurf && g_pHyprRenderer)
++            g_pHyprRenderer->setSurfaceScanoutMode(prevSurf, nullptr);
++        if (targetScanoutSurf) {
++            if (g_pHyprRenderer && m_self)
++                g_pHyprRenderer->setSurfaceScanoutMode(targetScanoutSurf, m_self.lock());
++            g_monitorScanoutSurface[this] = targetScanoutSurf;
++        } else if (it != g_monitorScanoutSurface.end()) {
++            g_monitorScanoutSurface.erase(it);
++        }
++    }
+ }
+ 
+ uint8_t CMonitor::isTearingBlocked(bool full) {
+@@ -2091,7 +2142,8 @@ uint16_t CMonitor::isDSBlocked(bool full) {
+         return reasons;
+     }
+ 
+-    if (PSURFACE->m_current.bufferSize != m_pixelSize || PSURFACE->m_current.transform != m_transform) {
++    Aquamarine::SOutputBufferView scanoutView;
++    if (!buildScanoutView(*this, PSURFACE, scanoutView)) {
+         reasons |= DS_BLOCK_TRANSFORM;
+         if (!full)
+             return reasons;
+@@ -2132,12 +2184,19 @@ bool CMonitor::attemptDirectScanout() {
+     const auto PSURFACE   = PCANDIDATE->getSolitaryResource();
+     auto       PBUFFER    = PSURFACE->m_current.buffer.m_buffer;
+ 
++    Aquamarine::SOutputBufferView view;
++    if (!buildScanoutView(*this, PSURFACE, view))
++        return false;
++
++    const auto params     = PSURFACE->m_current.buffer->dmabuf();
++    const bool BUFFERDEAD = !params.success || params.planes <= 0;
++
+     // #TODO this entire bit needs figuring out, vrr goes down the drain without it
+-    if (PBUFFER == m_output->state->state().buffer && *PSAME) {
++    if (PBUFFER == m_output->state->state().buffer && m_output->state->state().bufferView == view && *PSAME) {
+         PSURFACE->presentFeedback(Time::steadyNow(), m_self.lock());
+ 
+         if (m_scanoutNeedsCursorUpdate) {
+-            if (!m_state.test()) {
++            if (BUFFERDEAD || !m_output->test()) {
+                 Log::logger->log(Log::TRACE, "attemptDirectScanout: failed basic test on cursor update");
+                 return false;
+             }
+@@ -2158,13 +2217,23 @@ bool CMonitor::attemptDirectScanout() {
+         return true;
+     }
+ 
+-    const auto params = PSURFACE->m_current.buffer->dmabuf();
++    if (BUFFERDEAD) {
++        Log::logger->log(Log::TRACE, "attemptDirectScanout: surface buffer was destroyed by the client");
++        return false;
++    }
+ 
+     Log::logger->log(Log::TRACE, "attemptDirectScanout: surface {:x} passed, will attempt, buffer {} fmt: {} -> {} (mod {})", rc<uintptr_t>(PSURFACE.get()),
+                      rc<uintptr_t>(PSURFACE->m_current.buffer.m_buffer.get()), m_drmFormat, params.format, params.modifier);
+ 
+-    // FIXME: make sure the buffer actually follows the available scanout dmabuf formats
+-    // and comes from the appropriate device. This may implode on multi-gpu!!
++    // Reject client buffers whose DRM format the output's scanout plane does not offer before
++    // mutating output state; otherwise setFormat() + rollback dirties AQ_OUTPUT_STATE_FORMAT and
++    // forces a modeset on every composed frame.
++    if (m_lastScanout.expired() || m_drmFormat != params.format) {
++        if (!Monitor::Scanout::isFormatSupportedForScanout(m_output->getRenderFormats(), params.format, params.modifier)) {
++            Log::logger->log(Log::TRACE, "attemptDirectScanout: buffer format {} (mod {}) not supported by output scanout plane", params.format, params.modifier);
++            return false;
++        }
++    }
+ 
+     // entering into scanout, so save monitor format
+     if (m_lastScanout.expired())
+@@ -2172,31 +2241,35 @@ bool CMonitor::attemptDirectScanout() {
+ 
+     const auto  previousFormat           = m_drmFormat;
+     const auto  previousBuffer           = m_output->state->state().buffer;
++    const auto  previousBufferView       = m_output->state->state().bufferView;
+     const auto  previousPresentationMode = m_output->state->state().presentationMode;
+     bool        scanoutCommitted         = false;
+-    CScopeGuard rollbackState            = {[this, previousFormat, previousBuffer, previousPresentationMode, &scanoutCommitted]() {
++    CScopeGuard rollbackState            = {[this, previousFormat, previousBuffer, previousBufferView, previousPresentationMode, &scanoutCommitted]() {
+         if (scanoutCommitted)
+             return;
+ 
+         m_drmFormat = previousFormat;
+-        m_output->state->setFormat(previousFormat);
++        if (m_output->state->state().drmFormat != previousFormat)
++            m_output->state->setFormat(previousFormat);
+         m_output->state->setBuffer(previousBuffer);
++        m_output->state->setBufferView(previousBufferView);
+         m_output->state->setPresentationMode(previousPresentationMode);
+         m_output->state->resetExplicitFences();
+     }};
+ 
+-    const bool  NEEDS_TEST = !m_lastScanout || m_drmFormat != params.format; // do not retest while it's active
++    const bool  NEEDS_TEST = !m_lastScanout || m_drmFormat != params.format || previousBufferView != view; // do not retest while steady
+     if (m_drmFormat != params.format) {
+         m_output->state->setFormat(params.format);
+         m_drmFormat = params.format;
+     }
+ 
+     m_output->state->setBuffer(PBUFFER);
++    m_output->state->setBufferView(view);
+     Log::logger->log(Log::TRACE, "attemptDirectScanout: setting presentation mode");
+     m_output->state->setPresentationMode(m_tearingState.activelyTearing ? Aquamarine::eOutputPresentationMode::AQ_OUTPUT_PRESENTATION_IMMEDIATE :
+                                                                           Aquamarine::eOutputPresentationMode::AQ_OUTPUT_PRESENTATION_VSYNC);
+ 
+-    if (NEEDS_TEST && !m_state.test()) {
++    if (NEEDS_TEST && !m_output->test()) {
+         Log::logger->log(Log::TRACE, "attemptDirectScanout: failed basic test");
+         return false;
+     }
+@@ -2258,12 +2331,17 @@ void CMonitor::handleDSleave() {
+     m_previousFSWindow.reset(); // recalc fs settings
+     m_directScanoutIsActive = false;
+ 
++    if (!m_output->state->state().bufferView.isDefault())
++        m_output->state->setBufferView({});
++
+     // reset DRM format, but only if needed since it might modeset
+     if (m_output->state->state().drmFormat != m_prevDrmFormat)
+         m_output->state->setFormat(m_prevDrmFormat);
+ 
+     m_drmFormat   = m_prevDrmFormat;
+     m_blurFBDirty = true;
++    m_damage.damageEntire();
++    m_state.updateSwapchain();
+ }
+ 
+ bool CMonitor::canAttemptDirectScanoutFast() const {
+@@ -2661,8 +2739,8 @@ void CMonitorState::ensureBufferPresent() {
+         return;
+     }
+ 
+-    if (STATE.buffer) {
+-        if (const auto params = STATE.buffer->dmabuf(); params.success && params.format == m_owner->m_drmFormat)
++    if (STATE.buffer && STATE.bufferView.isDefault()) {
++        if (const auto params = STATE.buffer->dmabuf(); params.success && params.planes > 0 && params.format == m_owner->m_drmFormat)
+             return;
+     }
+ 
+diff --git a/src/output/ScanoutGeometry.hpp b/src/output/ScanoutGeometry.hpp
+new file mode 100644
+index 0000000..79df2b1
+--- /dev/null
++++ b/src/output/ScanoutGeometry.hpp
+@@ -0,0 +1,245 @@
++#pragma once
++
++#include <aquamarine/output/Output.hpp>
++#include <aquamarine/backend/Misc.hpp>
++#include <drm_fourcc.h>
++#include <wayland-server-protocol.h>
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <ranges>
++#include <vector>
++#include "../helpers/math/Math.hpp"
++
++class CWLSurfaceResource;
++
++namespace Monitor::Scanout {
++
++    void setSurfaceBlankOrBlack(const CWLSurfaceResource* surf, bool blankOrBlack);
++    void clearSurfaceBlankOrBlack(const CWLSurfaceResource* surf);
++    bool isSurfaceBlankOrBlack(const CWLSurfaceResource* surf);
++
++    struct SScanoutGeometryInput {
++        Vector2D            bufferSize;
++        Vector2D            surfaceSize;
++        Vector2D            subsurfaceOffset;
++        bool                isSubsurface     = false;
++        wl_output_transform bufferTransform  = WL_OUTPUT_TRANSFORM_NORMAL;
++        int                 bufferScale      = 1;
++        bool                hasSourceCrop    = false;
++        CBox                sourceCrop;
++        Vector2D            monitorPixelSize;
++        float               monitorScale     = 1.0f;
++        wl_output_transform monitorTransform = WL_OUTPUT_TRANSFORM_NORMAL;
++    };
++
++    inline bool isPixelBlankOrBlack(uint32_t drmFormat, uint32_t pixel) {
++        switch (drmFormat) {
++            case DRM_FORMAT_ARGB8888:
++            case DRM_FORMAT_ABGR8888: return (pixel >> 24) == 0 || (pixel & 0x00FFFFFFu) == 0;
++            case DRM_FORMAT_XRGB8888:
++            case DRM_FORMAT_XBGR8888: return (pixel & 0x00FFFFFFu) == 0;
++            case DRM_FORMAT_RGBA8888:
++            case DRM_FORMAT_BGRA8888: return (pixel & 0x000000FFu) == 0 || (pixel & 0xFFFFFF00u) == 0;
++            case DRM_FORMAT_RGBX8888:
++            case DRM_FORMAT_BGRX8888: return (pixel & 0xFFFFFF00u) == 0;
++            default: return false;
++        }
++    }
++
++    inline bool isBufferBlankOrBlack(uint32_t drmFormat, const uint8_t* data, size_t dataSize, const Vector2D& bufferSize) {
++        if (!data || bufferSize.x < 1.0 || bufferSize.y < 1.0 || bufferSize.x > 4.0 || bufferSize.y > 4.0)
++            return false;
++
++        const size_t w = static_cast<size_t>(std::llround(bufferSize.x));
++        const size_t h = static_cast<size_t>(std::llround(bufferSize.y));
++        if (w == 0 || h == 0 || static_cast<double>(w) != bufferSize.x || static_cast<double>(h) != bufferSize.y)
++            return false;
++
++        const size_t stride = dataSize / h;
++        if (stride < w * 4 || dataSize < (h - 1) * stride + w * 4)
++            return false;
++
++        for (size_t y = 0; y < h; ++y) {
++            for (size_t x = 0; x < w; ++x) {
++                uint32_t px = 0;
++                std::memcpy(&px, data + y * stride + x * 4, sizeof(px));
++                if (!isPixelBlankOrBlack(drmFormat, px))
++                    return false;
++            }
++        }
++
++        return true;
++    }
++
++    inline bool isRegionCoveringSize(const CRegion& region, const Vector2D& size) {
++        if (size.x <= 0.0 || size.y <= 0.0 || region.empty())
++            return false;
++
++        const double w = std::ceil(size.x);
++        const double h = std::ceil(size.y);
++        if (w <= 0.0 || h <= 0.0)
++            return false;
++
++        CRegion uncovered = CBox{{0.0, 0.0}, {w, h}};
++        uncovered.subtract(region);
++        return uncovered.empty();
++    }
++
++    inline bool isFormatSupportedForScanout(const std::vector<Aquamarine::SDRMFormat>& formats, uint32_t drmFormat, uint64_t modifier) {
++        if (formats.empty())
++            return true;
++
++        return std::ranges::any_of(formats, [&](const auto& f) {
++            if (f.drmFormat != drmFormat)
++                return false;
++            if (modifier == DRM_FORMAT_MOD_INVALID || f.modifiers.empty())
++                return true;
++            return std::ranges::contains(f.modifiers, modifier) || std::ranges::contains(f.modifiers, DRM_FORMAT_MOD_INVALID);
++        });
++    }
++
++    inline bool computeScanoutView(const SScanoutGeometryInput& in, Aquamarine::SOutputBufferView& out) {
++        out = {};
++
++        if (!std::isfinite(in.bufferSize.x) || !std::isfinite(in.bufferSize.y) || in.bufferSize.x <= 0.0 || in.bufferSize.y <= 0.0)
++            return false;
++        if (!std::isfinite(in.surfaceSize.x) || !std::isfinite(in.surfaceSize.y) || in.surfaceSize.x <= 0.0 || in.surfaceSize.y <= 0.0)
++            return false;
++        if (!std::isfinite(in.subsurfaceOffset.x) || !std::isfinite(in.subsurfaceOffset.y))
++            return false;
++        if (!std::isfinite(in.monitorPixelSize.x) || !std::isfinite(in.monitorPixelSize.y) || in.monitorPixelSize.x <= 0.0 || in.monitorPixelSize.y <= 0.0)
++            return false;
++        if (!std::isfinite(in.monitorScale) || in.monitorScale <= 0.0f || in.bufferScale < 1)
++            return false;
++
++        CBox srcBox{{0.0, 0.0}, in.bufferSize};
++        bool hasCrop = false;
++        if (in.hasSourceCrop) {
++            if (in.bufferTransform != WL_OUTPUT_TRANSFORM_NORMAL)
++                return false;
++
++            srcBox = in.sourceCrop.copy().scale(static_cast<double>(in.bufferScale));
++            if (!std::isfinite(srcBox.x) || !std::isfinite(srcBox.y) || !std::isfinite(srcBox.width) || !std::isfinite(srcBox.height))
++                return false;
++            if (srcBox.x < 0.0 || srcBox.y < 0.0 || srcBox.width <= 0.0 || srcBox.height <= 0.0)
++                return false;
++            if (srcBox.x + srcBox.width > in.bufferSize.x + 1e-3 || srcBox.y + srcBox.height > in.bufferSize.y + 1e-3)
++                return false;
++
++            srcBox.width  = std::min(srcBox.width, in.bufferSize.x - srcBox.x);
++            srcBox.height = std::min(srcBox.height, in.bufferSize.y - srcBox.y);
++            if (srcBox.width <= 0.0 || srcBox.height <= 0.0)
++                return false;
++
++            if (srcBox.x < 1e-3 && srcBox.y < 1e-3 && std::abs(srcBox.width - in.bufferSize.x) < 1e-3 && std::abs(srcBox.height - in.bufferSize.y) < 1e-3) {
++                hasCrop = false;
++                srcBox  = CBox{{0.0, 0.0}, in.bufferSize};
++            } else {
++                hasCrop = true;
++            }
++        }
++
++        const double scale = static_cast<double>(in.monitorScale);
++
++        // Solitary toplevel surfaces (including XWayland with force_zero_scaling) always fill
++        // the monitor: preserve exact 1:1 direct scanout on all transforms via default empty view,
++        // or scale/crop to the full mode on normal transforms.
++        if (!in.isSubsurface) {
++            if (!hasCrop && in.bufferSize == in.monitorPixelSize && in.bufferTransform == in.monitorTransform) {
++                out = {};
++                return true;
++            }
++
++            if (in.bufferTransform != WL_OUTPUT_TRANSFORM_NORMAL || in.monitorTransform != WL_OUTPUT_TRANSFORM_NORMAL)
++                return false;
++
++            const int64_t modeW = std::llround(in.monitorPixelSize.x);
++            const int64_t modeH = std::llround(in.monitorPixelSize.y);
++            if (modeW <= 0 || modeH <= 0)
++                return false;
++
++            out.source      = hasCrop ? srcBox : CBox{};
++            out.destination = CBox{0.0, 0.0, static_cast<double>(modeW), static_cast<double>(modeH)};
++            return true;
++        }
++
++        // Preserve exact 1:1 full-screen direct scanout for full-monitor subsurfaces on all
++        // transforms (including rotated outputs) using a default empty SOutputBufferView.
++        if (!hasCrop && in.bufferSize == in.monitorPixelSize && in.bufferTransform == in.monitorTransform) {
++            const bool   is90or270 = (in.monitorTransform % 2) == 1;
++            const double monLogW   = (is90or270 ? in.monitorPixelSize.y : in.monitorPixelSize.x) / scale;
++            const double monLogH   = (is90or270 ? in.monitorPixelSize.x : in.monitorPixelSize.y) / scale;
++            if (std::abs(in.subsurfaceOffset.x) <= 1.0 && std::abs(in.subsurfaceOffset.y) <= 1.0 && std::abs(in.surfaceSize.x - monLogW) <= 1.5 &&
++                std::abs(in.surfaceSize.y - monLogH) <= 1.5) {
++                out = {};
++                return true;
++            }
++        }
++
++        // Scaled, cropped, or positioned scanout requires normal transform on both surface and output.
++        if (in.bufferTransform != WL_OUTPUT_TRANSFORM_NORMAL || in.monitorTransform != WL_OUTPUT_TRANSFORM_NORMAL)
++            return false;
++
++        const int64_t modeW = std::llround(in.monitorPixelSize.x);
++        const int64_t modeH = std::llround(in.monitorPixelSize.y);
++        if (modeW <= 0 || modeH <= 0)
++            return false;
++
++        int64_t dx = std::llround(in.subsurfaceOffset.x * scale);
++        int64_t dy = std::llround(in.subsurfaceOffset.y * scale);
++        int64_t dw = std::llround(in.surfaceSize.x * scale);
++        int64_t dh = std::llround(in.surfaceSize.y * scale);
++
++        // Keep native 1:1 density pixel-exact when fractional logical rounding differs by 1px
++        // (e.g. a 3326x2160 swapchain in a 2217x1440 logical subsurface at scale 1.5).
++        if (!hasCrop) {
++            const int64_t bufW = std::llround(in.bufferSize.x);
++            const int64_t bufH = std::llround(in.bufferSize.y);
++            if (std::abs(dw - bufW) <= 1 && std::abs(in.surfaceSize.x - in.bufferSize.x / scale) <= 1.0 && bufW <= modeW)
++                dw = bufW;
++            if (std::abs(dh - bufH) <= 1 && std::abs(in.surfaceSize.y - in.bufferSize.y / scale) <= 1.0 && bufH <= modeH)
++                dh = bufH;
++        }
++
++        // Allow 1px fractional-scale rounding at monitor edges and clamp strictly within [0, mode].
++        if (dx == -1)
++            dx = 0;
++        if (dy == -1)
++            dy = 0;
++        if (dx < 0 || dy < 0 || dw <= 0 || dh <= 0)
++            return false;
++
++        if (dx + dw == modeW + 1) {
++            if (dx > 0)
++                --dx;
++            else
++                --dw;
++        }
++        if (dy + dh == modeH + 1) {
++            if (dy > 0)
++                --dy;
++            else
++                --dh;
++        }
++
++        if (dx == 0 && dw == modeW - 1 && std::abs(in.surfaceSize.x * scale - static_cast<double>(modeW)) <= 1.0)
++            dw = modeW;
++        if (dy == 0 && dh == modeH - 1 && std::abs(in.surfaceSize.y * scale - static_cast<double>(modeH)) <= 1.0)
++            dh = modeH;
++
++        if (dw <= 0 || dh <= 0 || dx + dw > modeW || dy + dh > modeH)
++            return false;
++
++        if (!hasCrop && dx == 0 && dy == 0 && dw == modeW && dh == modeH && std::llround(in.bufferSize.x) == modeW && std::llround(in.bufferSize.y) == modeH) {
++            out = {};
++            return true;
++        }
++
++        out.source      = hasCrop ? srcBox : CBox{};
++        out.destination = CBox{static_cast<double>(dx), static_cast<double>(dy), static_cast<double>(dw), static_cast<double>(dh)};
++        return true;
++    }
++
++}
+diff --git a/src/protocols/LinuxDMABUF.cpp b/src/protocols/LinuxDMABUF.cpp
+index 897c98d..455a325 100644
+--- a/src/protocols/LinuxDMABUF.cpp
++++ b/src/protocols/LinuxDMABUF.cpp
+@@ -2,12 +2,17 @@
+ #include <algorithm>
+ #include <set>
+ #include <tuple>
++#include <unordered_map>
+ #include "../helpers/MiscFunctions.hpp"
+ #include <sys/mman.h>
+ #include <xf86drm.h>
+ #include <fcntl.h>
+ #include <sys/stat.h>
+ #include "core/Compositor.hpp"
++#include "core/Subcompositor.hpp"
++#include "ContentType.hpp"
++#include "../config/ConfigValue.hpp"
++#include "../managers/fullscreen/FullscreenController.hpp"
+ #include "render/Renderer.hpp"
+ #include "types/DMABuffer.hpp"
+ #include "types/WLBuffer.hpp"
+@@ -18,6 +23,51 @@
+ 
+ using namespace Hyprutils::OS;
+ 
++static std::unordered_map<const CLinuxDMABUFFeedbackResource*, PHLMONITORREF> g_feedbackScanoutMonitor;
++
++static SP<CWLSurfaceResource> resolveRootSurface(SP<CWLSurfaceResource> surf) {
++    if (!surf)
++        return nullptr;
++    if (surf->m_role && surf->m_role->role() == SURFACE_ROLE_SUBSURFACE) {
++        if (auto sub = sc<CSubsurfaceRole*>(surf->m_role.get())->m_subsurface.lock(); sub) {
++            if (auto root = sub->t1Parent(); root)
++                return root;
++        }
++    }
++    return surf;
++}
++
++static PHLMONITOR resolveFullscreenScanoutMonitor(SP<CWLSurfaceResource> surf) {
++    static auto PDIRECTSCANOUT = CConfigValue<Config::INTEGER>("render:direct_scanout");
++    if (*PDIRECTSCANOUT == 0)
++        return nullptr;
++
++    auto root = resolveRootSurface(surf);
++    if (!root)
++        return nullptr;
++
++    auto hlSurface = Desktop::View::CWLSurface::fromResource(root);
++    if (!hlSurface)
++        return nullptr;
++
++    auto w = Desktop::View::CWindow::fromView(hlSurface->view());
++    if (!w)
++        return nullptr;
++
++    if (*PDIRECTSCANOUT == 2 && w->getContentType() != NContentType::CONTENT_TYPE_GAME)
++        return nullptr;
++
++    auto mon = w->m_monitor.lock();
++    if (!mon)
++        return nullptr;
++
++    if (Fullscreen::controller()->getFullscreenWindow(mon) != w ||
++        Fullscreen::controller()->getFullscreenModes(w).internal != Fullscreen::FSMODE_FULLSCREEN)
++        return nullptr;
++
++    return mon->m_self.lock();
++}
++
+ static std::optional<dev_t> devIDFromFD(int fd) {
+     struct stat stat;
+     if (fstat(fd, &stat) != 0)
+@@ -333,6 +383,26 @@ CLinuxDMABUFFeedbackResource::CLinuxDMABUFFeedbackResource(UP<CZwpLinuxDmabufFee
+ 
+     auto& formatTable = PROTO::linuxDma->m_formatTable;
+     m_resource->sendFormatTable(formatTable->m_tableFD.get(), formatTable->m_tableSize);
++
++    if (auto fsMon = resolveFullscreenScanoutMonitor(m_surface); fsMon) {
++        const auto monitorTranchePair =
++            std::ranges::find_if(formatTable->m_monitorTranches, [fsMon](const std::pair<PHLMONITORREF, SDMABUFTranche>& pair) { return pair.first == fsMon; });
++        if (monitorTranchePair != formatTable->m_monitorTranches.end()) {
++            auto            mainDevice = PROTO::linuxDma->m_mainDevice;
++            struct wl_array deviceArr  = {
++                 .size = sizeof(mainDevice),
++                 .data = sc<void*>(&mainDevice),
++            };
++            m_resource->sendMainDevice(&deviceArr);
++            sendTranche(monitorTranchePair->second);
++            sendTranche(formatTable->m_rendererTranche);
++            m_resource->sendDone();
++            m_lastFeedbackWasScanout       = true;
++            g_feedbackScanoutMonitor[this] = fsMon;
++            return;
++        }
++    }
++
+     sendDefaultFeedback();
+ }
+ 
+@@ -373,6 +443,7 @@ void CLinuxDMABUFFeedbackResource::sendDefaultFeedback() {
+     m_resource->sendDone();
+ 
+     m_lastFeedbackWasScanout = false;
++    g_feedbackScanoutMonitor.erase(this);
+ }
+ 
+ CLinuxDMABUFResource::CLinuxDMABUFResource(UP<CZwpLinuxDmabufV1>&& resource_) : m_resource(std::move(resource_)) {
+@@ -543,14 +614,16 @@ void CLinuxDMABufV1Protocol::resetFormatTable() {
+ 
+     LOGM(Log::DEBUG, "Resetting format table");
+ 
+-    // this might be a big copy
+-    auto newFormatTable = makeUnique<CDMABUFFormatTable>(m_formatTable->m_rendererTranche, m_formatTable->m_monitorTranches);
++    // Install the new table before emitting tranche indices so clients receive indices matching the new fd.
++    m_formatTable = makeUnique<CDMABUFFormatTable>(m_formatTable->m_rendererTranche, m_formatTable->m_monitorTranches);
+ 
+     for (auto const& feedback : m_feedbacks) {
+-        feedback->m_resource->sendFormatTable(newFormatTable->m_tableFD.get(), newFormatTable->m_tableSize);
++        feedback->m_resource->sendFormatTable(m_formatTable->m_tableFD.get(), m_formatTable->m_tableSize);
++        g_feedbackScanoutMonitor.erase(feedback.get());
+         if (feedback->m_lastFeedbackWasScanout) {
+             PHLMONITOR mon;
+-            auto       HLSurface = Desktop::View::CWLSurface::fromResource(feedback->m_surface);
++            auto       rootSurf  = resolveRootSurface(feedback->m_surface);
++            auto       HLSurface = rootSurf ? Desktop::View::CWLSurface::fromResource(rootSurf) : nullptr;
+             if (!HLSurface) {
+                 feedback->sendDefaultFeedback();
+                 continue;
+@@ -564,14 +637,12 @@ void CLinuxDMABufV1Protocol::resetFormatTable() {
+                 continue;
+             }
+ 
++            feedback->m_lastFeedbackWasScanout = false;
+             updateScanoutTranche(feedback->m_surface, mon);
+         } else {
+             feedback->sendDefaultFeedback();
+         }
+     }
+-
+-    // delete old table after we sent new one
+-    m_formatTable = std::move(newFormatTable);
+ }
+ 
+ void CLinuxDMABufV1Protocol::bindManager(wl_client* client, void* data, uint32_t ver, uint32_t id) {
+@@ -589,6 +660,7 @@ void CLinuxDMABufV1Protocol::destroyResource(CLinuxDMABUFResource* resource) {
+ }
+ 
+ void CLinuxDMABufV1Protocol::destroyResource(CLinuxDMABUFFeedbackResource* resource) {
++    g_feedbackScanoutMonitor.erase(resource);
+     std::erase_if(m_feedbacks, [&](const auto& other) { return other.get() == resource; });
+ }
+ 
+@@ -616,11 +688,19 @@ void CLinuxDMABufV1Protocol::updateScanoutTranche(SP<CWLSurfaceResource> surface
+     }
+ 
+     if (!pMonitor) {
++        if (!feedbackResource->m_lastFeedbackWasScanout)
++            return;
+         LOGM(Log::DEBUG, "updateScanoutTranche: resetting feedback");
+         feedbackResource->sendDefaultFeedback();
+         return;
+     }
+ 
++    if (feedbackResource->m_lastFeedbackWasScanout) {
++        const auto it = g_feedbackScanoutMonitor.find(feedbackResource.get());
++        if (it != g_feedbackScanoutMonitor.end() && it->second.lock() == pMonitor)
++            return;
++    }
++
+     const auto& monitorTranchePair =
+         std::ranges::find_if(m_formatTable->m_monitorTranches, [pMonitor](std::pair<PHLMONITORREF, SDMABUFTranche> pair) { return pair.first == pMonitor; });
+ 
+@@ -646,7 +726,8 @@ void CLinuxDMABufV1Protocol::updateScanoutTranche(SP<CWLSurfaceResource> surface
+ 
+     feedbackResource->m_resource->sendDone();
+ 
+-    feedbackResource->m_lastFeedbackWasScanout = true;
++    feedbackResource->m_lastFeedbackWasScanout       = true;
++    g_feedbackScanoutMonitor[feedbackResource.get()] = pMonitor;
+ }
+ 
+ dev_t CLinuxDMABufV1Protocol::getMainDevice() {
+diff --git a/src/protocols/core/Compositor.cpp b/src/protocols/core/Compositor.cpp
+index ddc034d..8efc3db 100644
+--- a/src/protocols/core/Compositor.cpp
++++ b/src/protocols/core/Compositor.cpp
+@@ -18,10 +18,39 @@
+ #include "../../state/MonitorState.hpp"
+ #include "protocols/types/SurfaceRole.hpp"
+ #include "render/Texture.hpp"
++#include "../../helpers/Format.hpp"
++#include "../../output/ScanoutGeometry.hpp"
+ #include <cstring>
++#include <unordered_map>
+ 
+ using namespace NColorManagement;
+ 
++namespace Monitor::Scanout {
++    static std::unordered_map<const CWLSurfaceResource*, bool> g_surfaceBlankBlack;
++
++    void setSurfaceBlankOrBlack(const CWLSurfaceResource* surf, bool blankOrBlack) {
++        if (!surf)
++            return;
++        if (blankOrBlack)
++            g_surfaceBlankBlack[surf] = true;
++        else
++            g_surfaceBlankBlack.erase(surf);
++    }
++
++    void clearSurfaceBlankOrBlack(const CWLSurfaceResource* surf) {
++        g_surfaceBlankBlack.erase(surf);
++    }
++
++    bool isSurfaceBlankOrBlack(const CWLSurfaceResource* surf) {
++        if (!surf)
++            return false;
++        if (!surf->m_current.texture)
++            return true;
++        const auto it = g_surfaceBlankBlack.find(surf);
++        return it != g_surfaceBlankBlack.end() && it->second;
++    }
++}
++
+ static bool addSafeDamage(CRegion& damage, int32_t x, int32_t y, int32_t w, int32_t h) {
+     if (w <= 0 || h <= 0)
+         return false;
+@@ -254,6 +283,7 @@ CWLSurfaceResource::CWLSurfaceResource(SP<CWlSurface> resource_) : m_resource(re
+ }
+ 
+ CWLSurfaceResource::~CWLSurfaceResource() {
++    Monitor::Scanout::clearSurfaceBlankOrBlack(this);
+     discardPresentationFeedbacks();
+     m_events.destroy.emit();
+ }
+@@ -638,6 +668,19 @@ void CWLSurfaceResource::commitState(SSurfaceState& state) {
+             updateCursorShm(m_current.accumulateBufferDamage());
+     }
+ 
++    if (!m_current.texture) {
++        Monitor::Scanout::clearSurfaceBlankOrBlack(this);
++    } else if (state.updated.bits.buffer || (m_current.buffer && m_current.buffer->isSynchronous())) {
++        bool blankOrBlack = false;
++        if (m_current.buffer && m_current.buffer->isSynchronous()) {
++            auto [dataPtr, fmt, dataSize] = m_current.buffer->beginDataPtr(0);
++            if (dataPtr)
++                blankOrBlack = Monitor::Scanout::isBufferBlankOrBlack(NFormatUtils::shmToDRM(fmt), dataPtr, dataSize, m_current.bufferSize);
++            m_current.buffer->endDataPtr();
++        }
++        Monitor::Scanout::setSurfaceBlankOrBlack(this, blankOrBlack);
++    }
++
+     if (m_current.texture)
+         m_current.texture->m_transform = Math::wlTransformToHyprutils(m_current.transform);
+ 
+@@ -802,8 +845,9 @@ void CWLSurfaceResource::presentFeedback(const Time::steady_tp& when, PHLMONITOR
+     else {
+         FEEDBACK->presented();
+         if (!pMonitor->m_lastScanout.expired()) {
+-            const auto WINDOW = m_hlSurface ? Desktop::View::CWindow::fromView(m_hlSurface->view()) : nullptr;
+-            if (WINDOW == pMonitor->m_lastScanout)
++            const auto SCANOUTWIN = pMonitor->m_lastScanout.lock();
++            const auto WINDOW     = m_hlSurface ? Desktop::View::CWindow::fromView(m_hlSurface->view()) : nullptr;
++            if (WINDOW == SCANOUTWIN || (SCANOUTWIN && SCANOUTWIN->getSolitaryResource().get() == this))
+                 FEEDBACK->setPresentationType(true);
+         }
+     }
+diff --git a/src/render/ElementRenderer.cpp b/src/render/ElementRenderer.cpp
+index 50b5a79..0776200 100644
+--- a/src/render/ElementRenderer.cpp
++++ b/src/render/ElementRenderer.cpp
+@@ -292,7 +292,7 @@ void IElementRenderer::drawSurface(WP<CSurfacePassElement> element, const CRegio
+         roundingPower = 2.0f;
+     }
+ 
+-    const bool WINDOWOPAQUE    = m_data.pWindow && m_data.pWindow->wlSurface()->resource() == m_data.surface ? m_data.pWindow->opaque() : false;
++    const bool WINDOWOPAQUE    = m_data.pWindow && m_data.pWindow->getSolitaryResource() == m_data.surface ? m_data.pWindow->opaque() : false;
+     const bool CANDISABLEBLEND = ALPHA >= 1.f && OVERALL_ALPHA >= 1.f && rounding <= 0 && WINDOWOPAQUE;
+ 
+     if (CANDISABLEBLEND)
+diff --git a/src/render/Renderer.cpp b/src/render/Renderer.cpp
+index 92b1ac7..809e94c 100644
+--- a/src/render/Renderer.cpp
++++ b/src/render/Renderer.cpp
+@@ -2157,9 +2157,13 @@ void IHyprRenderer::renderMonitor(PHLMONITOR pMonitor, bool commit) {
+ 
+     bool renderCursor = true;
+ 
+-    if (pMonitor->m_solitaryClient && (!finalDamage.empty() || *PSOLDAMAGE))
+-        renderWindow(pMonitor->m_solitaryClient.lock(), pMonitor, NOW, false, RENDER_PASS_MAIN /* solitary = no popups */);
+-    else if (!finalDamage.empty()) {
++    if (pMonitor->m_solitaryClient && (!finalDamage.empty() || *PSOLDAMAGE)) {
++        const auto solWin  = pMonitor->m_solitaryClient.lock();
++        const auto solSurf = solWin ? solWin->getSolitaryResource() : nullptr;
++        if (solWin && solSurf && solSurf != solWin->wlSurface()->resource())
++            m_renderPass.add(makeUnique<CClearPassElement>(CClearPassElement::SClearData{Colors::BLACK}));
++        renderWindow(solWin, pMonitor, NOW, false, RENDER_PASS_MAIN /* solitary = no popups */);
++    } else if (!finalDamage.empty()) {
+         if (pMonitor->isMirror()) {
+             blend(false);
+             renderMirrored();
