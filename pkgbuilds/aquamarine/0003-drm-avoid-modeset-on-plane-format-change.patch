@@ -1,0 +1,257 @@
+From bddcfba35607a8a42742d6916a02a6ae3642f3bc Mon Sep 17 00:00:00 2001
+From: DjDeveloperr <hey@djdev.me>
+Date: Mon, 28 Dec 2026 10:59:25 -0500
+Subject: [PATCH] drm: avoid CRTC modesets on live plane format switch and use
+ authoritative IN_FORMATS
+
+When an atomic KMS output is configured at one pixel format (e.g. XRGB2101010
+for a 10-bit desktop) and directly scans out a client buffer with a different
+format (e.g. XRGB8888 / XBGR8888 from a game), two unnecessary modeset paths
+currently trigger a full CRTC modeset / display link retrain (causing a ~1.5 s
+HPD stutter on display controllers such as Apple DCP):
+
+1. CDRMAtomicRequest::addConnector() derives the connector's max_bpc property
+   from the transient primary-plane FB format (data.mainFB) rather than the
+   output's configured format (STATE.drmFormat), flipping max_bpc between 10
+   and 8 whenever direct scanout starts or stops. Derive max_bpc from
+   STATE.drmFormat (falling back to mainFB only when unset, while preserving
+   the YCbCr guard) so connector link depth remains stable across live plane
+   format switches.
+2. CDRMOutput::commitState() treats any params.format != STATE.drmFormat as a
+   formatMismatch that forces a blocking modeset and mutates outputState.drmFormat,
+   and its error-recovery path can escalate a failed plane-format or custom
+   bufferView probe/commit into a disruptive modeset (and latch commitTainted
+   even on onlyTest). On atomic KMS, switch the primary plane FB format live
+   via a non-modeset page-flip without mutating STATE.drmFormat, drop
+   DRM_MODE_PAGE_FLIP_ASYNC for single-frame format/modifier/size/view
+   transitions with a one-shot vsync retry on failure, never escalate a live
+   plane-format change or non-default bufferView into a modeset, and never
+   latch commitTainted on test-only commits. Keep legacy non-atomic modeset
+   fallback unchanged, and allow commitAsync() in steady state when the active
+   FB already matches (format, modifier, bufferView, size).
+3. SDRMPlane::init() pre-seeds {DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_INVALID}
+   before parsing the plane's IN_FORMATS blob, putting LINEAR ahead of
+   plane-preferred compressed/tiled modifiers (such as APPLE_INTERCHANGE),
+   duplicating LINEAR, and polluting the modifier list with INVALID. Populate
+   formats authoritatively from IN_FORMATS when present, preserving kernel
+   modifier priority order, and fall back to plane->formats only when
+   IN_FORMATS is absent or empty.
+
+Modifies no public Aquamarine headers (ABI unchanged).
+
+Signed-off-by: DjDeveloperr <hey@djdev.me>
+---
+ src/backend/drm/DRM.cpp         | 102 +++++++++++++++++++++++---------
+ src/backend/drm/impl/Atomic.cpp |  13 ++--
+ tests/Output.cpp                |  17 ++++++
+ 3 files changed, 100 insertions(+), 32 deletions(-)
+
+diff --git a/src/backend/drm/DRM.cpp b/src/backend/drm/DRM.cpp
+index 9464c52..7cb5e31 100644
+--- a/src/backend/drm/DRM.cpp
++++ b/src/backend/drm/DRM.cpp
+@@ -1674,15 +1674,7 @@ bool Aquamarine::SDRMPlane::init(drmModePlane* plane) {
+ 
+     backend->backend->log(AQ_LOG_DEBUG, std::format("drm: Plane {} has {} formats", id, plane->count_formats));
+ 
+-    for (size_t i = 0; i < plane->count_formats; ++i) {
+-        if (type != DRM_PLANE_TYPE_CURSOR)
+-            formats.emplace_back(SDRMFormat{.drmFormat = plane->formats[i], .modifiers = {DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_INVALID}});
+-        else
+-            formats.emplace_back(SDRMFormat{.drmFormat = plane->formats[i], .modifiers = {DRM_FORMAT_MOD_LINEAR}});
+-
+-        TRACE(backend->backend->log(AQ_LOG_TRACE, std::format("drm: | Format {}", fourccToName(plane->formats[i]))));
+-    }
+-
++    bool populatedFromInFormats = false;
+     if (props.values.in_formats && backend->drmProps.supportsAddFb2Modifiers) {
+         backend->backend->log(AQ_LOG_DEBUG, "drm: Plane: checking for modifiers");
+ 
+@@ -1706,13 +1698,25 @@ bool Aquamarine::SDRMPlane::init(drmModePlane* plane) {
+ 
+             if (it == formats.end())
+                 formats.emplace_back(SDRMFormat{.drmFormat = iter.fmt, .modifiers = {iter.mod}});
+-            else
++            else if (!std::ranges::contains(it->modifiers, iter.mod))
+                 it->modifiers.emplace_back(iter.mod);
++            populatedFromInFormats = true;
+         }
+ 
+         drmModeFreePropertyBlob(blob);
+     }
+ 
++    if (!populatedFromInFormats) {
++        for (size_t i = 0; i < plane->count_formats; ++i) {
++            if (type != DRM_PLANE_TYPE_CURSOR)
++                formats.emplace_back(SDRMFormat{.drmFormat = plane->formats[i], .modifiers = {DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_INVALID}});
++            else
++                formats.emplace_back(SDRMFormat{.drmFormat = plane->formats[i], .modifiers = {DRM_FORMAT_MOD_LINEAR}});
++
++            TRACE(backend->backend->log(AQ_LOG_TRACE, std::format("drm: | Format {}", fourccToName(plane->formats[i]))));
++        }
++    }
++
+     for (size_t i = 0; i < backend->crtcs.size(); ++i) {
+         uint32_t crtcBit = (1 << i);
+         if (!(plane->possible_crtcs & crtcBit))
+@@ -2732,18 +2736,42 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
+         data.mainFB = drmFB;
+     }
+ 
+-    // sometimes, our consumer could f up the swapchain format and change it without the state changing
+-    bool formatMismatch = false;
++    // Compare the incoming primary plane buffer against the currently displayed FB and the
++    // output's configured drmFormat.
++    const SP<CDRMFB> ACTIVE_FB         = connector->crtc->primary ? (connector->crtc->primary->back ? connector->crtc->primary->back : connector->crtc->primary->front) : nullptr;
++    bool             formatMismatch    = false;
++    bool             planeFormatChange = false;
+     if (data.mainFB) {
+-        if (const auto params = data.mainFB->buffer->dmabuf(); params.success && params.format != STATE.drmFormat) {
+-            // formats mismatch. Update the state format and roll with it
+-            backend->backend->log(AQ_LOG_WARNING,
+-                                  std::format("drm: Formats mismatch in commit, buffer is {} but output is set to {}. Modesetting to {}", fourccToName(params.format),
+-                                              fourccToName(STATE.drmFormat), fourccToName(params.format)));
+-            data.outputState.drmFormat = params.format;
+-            formatMismatch             = true;
+-            // TODO: reject if tearing? We will miss a frame event!
+-            flags &= ~DRM_MODE_PAGE_FLIP_ASYNC; // we cannot modeset with async pf
++        if (const auto params = data.mainFB->buffer->dmabuf(); params.success) {
++            if (ACTIVE_FB && !ACTIVE_FB->dead && ACTIVE_FB->buffer) {
++                const auto activeParams = ACTIVE_FB->buffer->dmabuf();
++                if ((activeParams.success && (activeParams.format != params.format || activeParams.modifier != params.modifier)) || ACTIVE_FB->view != STATE.bufferView ||
++                    ACTIVE_FB->buffer->size != data.mainFB->buffer->size) {
++                    // Kernel atomic async flips reject primary-plane format, modifier, or geometry
++                    // transitions (-EINVAL). Drop ASYNC for this single transition frame so we flip
++                    // cleanly without failing scanout or escalating to a CRTC modeset.
++                    flags &= ~DRM_MODE_PAGE_FLIP_ASYNC;
++                }
++            }
++
++            if (params.format != STATE.drmFormat) {
++                if (backend->atomic) {
++                    // Atomic KMS allows switching the primary plane FB format live via page-flip
++                    // without changing connector max_bpc or triggering a CRTC modeset. Keep
++                    // data.outputState.drmFormat at the output's configured format so internalState
++                    // and max_bpc remain stable across direct-scanout entry and exit.
++                    planeFormatChange = true;
++                } else {
++                    // Legacy drmModePageFlip cannot switch formats; fall back to a modeset.
++                    backend->backend->log(AQ_LOG_WARNING,
++                                          std::format("drm: Formats mismatch in commit, buffer is {} but output is set to {}. Modesetting to {}", fourccToName(params.format),
++                                                      fourccToName(STATE.drmFormat), fourccToName(params.format)));
++                    data.outputState.drmFormat = params.format;
++                    formatMismatch             = true;
++                    // TODO: reject if tearing? We will miss a frame event!
++                    flags &= ~DRM_MODE_PAGE_FLIP_ASYNC; // we cannot modeset with async pf
++                }
++            }
+         }
+     }
+ 
+@@ -2812,15 +2840,26 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
+     if (acquiredModesetBuffer && (onlyTest || !ok))
+         swapchain->rollback();
+ 
+-    if (!ok && !data.modeset && !connector->commitTainted) {
++    if (!ok && !data.modeset && !onlyTest && (data.flags & DRM_MODE_PAGE_FLIP_ASYNC)) {
++        // Async page-flips reject non-trivial plane property transitions; retry once as a normal
++        // non-blocking vsync flip without escalating to a CRTC modeset.
++        data.atomic = {};
++        data.flags &= ~DRM_MODE_PAGE_FLIP_ASYNC;
++        ok = connector->commitState(data);
++    }
++
++    if (!ok && !data.modeset && !connector->commitTainted && !planeFormatChange && STATE.bufferView.isDefault()) {
+         // attempt to re-modeset, however, flip a tainted flag if the modesetting fails
+-        // to avoid doing this over and over.
++        // to avoid doing this over and over. Never escalate a live plane-format change or custom
++        // bufferView direct-scanout probe/commit into a disruptive CRTC modeset; let the caller
++        // fall back to compositing instead.
++        data.atomic   = {};
+         data.modeset  = true;
+         data.blocking = true;
+         data.flags    = onlyTest ? 0 : DRM_MODE_PAGE_FLIP_EVENT;
+         ok            = connector->commitState(data);
+ 
+-        if (!ok)
++        if (!ok && !onlyTest)
+             connector->commitTainted = true;
+     }
+ 
+@@ -3129,9 +3168,18 @@ Aquamarine::IOutput::SCommitSubmission Aquamarine::CDRMOutput::commitAsync(const
+     if (!prepareAsyncCommitData(SNAPSHOT, data, mgpuFence, mgpuAcquired, requiresSync))
+         return {.error = requiresSync ? ENOTSUP : EINVAL};
+ 
+-    const auto MAIN_BUFFER = data.mainFB ? data.mainFB->buffer.lock() : nullptr;
+-    const auto ATTRS       = MAIN_BUFFER ? MAIN_BUFFER->dmabuf() : SDMABUFAttrs{};
+-    if (ATTRS.success && ATTRS.format != STATE.drmFormat)
++    const auto       MAIN_BUFFER = data.mainFB ? data.mainFB->buffer.lock() : nullptr;
++    const auto       ATTRS       = MAIN_BUFFER ? MAIN_BUFFER->dmabuf() : SDMABUFAttrs{};
++    const SP<CDRMFB> ACTIVE_FB   = connector->crtc->primary ? (connector->crtc->primary->back ? connector->crtc->primary->back : connector->crtc->primary->front) : nullptr;
++    bool             sameActive  = false;
++    if (ACTIVE_FB && !ACTIVE_FB->dead && ACTIVE_FB->buffer && MAIN_BUFFER && ATTRS.success) {
++        const auto ACTIVE_ATTRS = ACTIVE_FB->buffer->dmabuf();
++        sameActive              = ACTIVE_ATTRS.success && ACTIVE_ATTRS.format == ATTRS.format && ACTIVE_ATTRS.modifier == ATTRS.modifier && ACTIVE_FB->view == STATE.bufferView &&
++            ACTIVE_FB->buffer->size == MAIN_BUFFER->size;
++    }
++    if (ATTRS.success && ATTRS.format != STATE.drmFormat && !sameActive)
++        return {.error = ENOTSUP};
++    if ((data.flags & DRM_MODE_PAGE_FLIP_ASYNC) && !sameActive)
+         return {.error = ENOTSUP};
+ 
+     if (options.lateCursor && cursorVisible && connector->crtc->cursor)
+diff --git a/src/backend/drm/impl/Atomic.cpp b/src/backend/drm/impl/Atomic.cpp
+index 0d93116..9068d8f 100644
+--- a/src/backend/drm/impl/Atomic.cpp
++++ b/src/backend/drm/impl/Atomic.cpp
+@@ -302,11 +302,14 @@ void Aquamarine::CDRMAtomicRequest::addConnector(Hyprutils::Memory::CSharedPoint
+ 
+         // Setup HDR
+         if (connector->props.values.max_bpc && connector->maxBpcBounds.at(0) && connector->maxBpcBounds.at(1) && !connector->maxBpcFailed) {
+-            const auto FORMAT = data.mainFB->buffer->dmabuf().format;
+-            // the plane converts YCbCr to RGB, so a video says nothing about the depth to drive the display at.
+-            // Following it would needlessly retrain the link whenever one goes on or off scanout.
+-            newMaxBpc =
+-                isFormatYCbCr(FORMAT) && connector->atomic.maxBpc ? connector->atomic.maxBpc : getMaxBPC(connector->maxBpcBounds.at(0), connector->maxBpcBounds.at(1), FORMAT);
++            // max_bpc configures the connector link depth, not the transient format of a direct-scanout
++            // primary plane buffer. Derive it from the output's configured drmFormat (falling back to
++            // mainFB when unset) so scanning out a different RGB or YCbCr buffer format does not flip
++            // max_bpc and force a display link retrain / CRTC modeset.
++            const auto BPC_FORMAT = STATE.drmFormat != DRM_FORMAT_INVALID ? STATE.drmFormat : data.mainFB->buffer->dmabuf().format;
++            newMaxBpc             = isFormatYCbCr(BPC_FORMAT) && connector->atomic.maxBpc ?
++                connector->atomic.maxBpc :
++                getMaxBPC(connector->maxBpcBounds.at(0), connector->maxBpcBounds.at(1), BPC_FORMAT);
+             if (forceConnProps || connector->atomic.maxBpc != newMaxBpc) {
+                 add(connector->id, connector->props.values.max_bpc, newMaxBpc);
+                 maxBpcEmitted = true;
+diff --git a/tests/Output.cpp b/tests/Output.cpp
+index 5b844b3..a098159 100644
+--- a/tests/Output.cpp
++++ b/tests/Output.cpp
+@@ -147,6 +147,23 @@ int main() {
+     viewState.setBuffer(nullptr);
+     EXPECT(viewState.state().bufferView.isDefault(), true);
+ 
++    // zero-modeset direct scanout keeps configured output drmFormat intact across view transitions
++    COutputState scanoutState;
++    scanoutState.setFormat(DRM_FORMAT_XRGB2101010);
++    scanoutState.consume(scanoutState.snapshot());
++    EXPECT(scanoutState.state().drmFormat, DRM_FORMAT_XRGB2101010);
++    EXPECT(scanoutState.needsReconfig(), false);
++    scanoutState.setBuffer(nullptr);
++    scanoutState.setBufferView(VIEW);
++    EXPECT(scanoutState.needsReconfig(), false);
++    EXPECT(!!(scanoutState.state().committed & COutputState::AQ_OUTPUT_STATE_FORMAT), false);
++    EXPECT(scanoutState.state().drmFormat, DRM_FORMAT_XRGB2101010);
++    scanoutState.consume(scanoutState.snapshot());
++    scanoutState.setBuffer(nullptr);
++    EXPECT(scanoutState.needsReconfig(), false);
++    EXPECT(scanoutState.state().bufferView.isDefault(), true);
++    EXPECT(scanoutState.state().drmFormat, DRM_FORMAT_XRGB2101010);
++
+     int pipeFDs[2] = {-1, -1};
+     EXPECT(pipe(pipeFDs), 0);
+     if (pipeFDs[0] >= 0) {
+-- 
+2.56.1
+
