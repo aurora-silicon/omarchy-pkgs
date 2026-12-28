@@ -11,7 +11,7 @@ arch=(aarch64)
 url="https://github.com/hyprwm/${pkgname^}"
 license=(BSD-3-Clause)
 depends=(cairo # libcairo.so
-         'aquamarine>=0.15.1-1.2' libaquamarine.so
+         'aquamarine>=0.15.1-1.3' libaquamarine.so
          libgcc # libgcc_s.so
          'libstdc++' # libstdc++.so
          glibc # libc.so libm.so
@@ -72,7 +72,7 @@ source=("$_archive.tar.gz::$url/releases/download/v$pkgver/source-v$pkgver.tar.g
 sha256sums=('03ad3f5ef152ff44116ffd56fcf808486211ecabf4f0ba567108ee746ba5cd2e'
             '380bb6d61c36d6c68bcccf242131f5b259734e8570ea39b3bc519b9ed137eddd'
             '8d35e55798724a1716a865213af17bba40927fdc2c171a6f0bcbe653b9373a8f'
-            '5335c8b287b2cd68b774531560ca5e1413824390705a47d3255f7b289919b930')
+            '728db47ceb5a6cb3c575969afcddd9911b35b37eb8d4b6232671fb79a22e854d')
 
 prepare() {
 	ln -sf hyprland-source "$_archive"
@@ -81,7 +81,7 @@ prepare() {
 	patch -Np1 --fuzz=0 -i "$srcdir/software-renderer.patch"
 	# Axxzy's alpha-format fallback (omacom/omarchy-pkgs#3854) for scanout planes without XRGB; not upstream
 	patch -Np1 --fuzz=0 -i "$srcdir/alpha-format-fallback.patch"
-	# Scaled/positioned direct scanout and subsurface scanout-tranche delivery; requires aquamarine >= 0.15.1-1.2 (COutputState::setBufferView)
+	# Scaled/positioned direct scanout, multi-subsurface Wine-Wayland pruning, zero-modeset plane format switching, and 2-tier EGL-intersected scanout tranches; requires aquamarine >= 0.15.1-1.3
 	patch -Np1 --fuzz=0 -i "$srcdir/scaled-direct-scanout.patch"
 	sed -i -e '/^release:/{n;s/-D/-DCMAKE_SKIP_RPATH=ON -D/}' Makefile
 	sed -i -e '/find_package.glaze/s/7...<8 //' {.,hyprpm,start}/CMakeLists.txt
