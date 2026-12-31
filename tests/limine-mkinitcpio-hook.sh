@@ -42,11 +42,52 @@ sys.exit(hook.wait())
 '
 socket_feed() { python3 -c "$SOCKET_FEED" "$@"; }
 
+# Hooks without NeedsTargets inherit pacman's own stdin, which under SSH, pipes,
+# sockets, or interactive terminals stays open with no EOF. Keep the writer end
+# open and enforce a strict timeout so any stdin drain deadlocks and fails.
+OPEN_STDIN_RUN='
+import os, pty, signal, socket, subprocess, sys
+kind = sys.argv[1]
+timeout = float(sys.argv[2])
+cmd = sys.argv[3:]
+keep_open = None
+if kind == "pipe":
+    r_fd, w_fd = os.pipe()
+    stdin_fd, keep_open = r_fd, w_fd
+elif kind == "socket":
+    parent, child = socket.socketpair()
+    stdin_fd, keep_open = child.fileno(), parent
+elif kind == "pty":
+    master_fd, slave_fd = pty.openpty()
+    stdin_fd, keep_open = slave_fd, master_fd
+else:
+    raise SystemExit("unknown stdin kind: %s" % kind)
+proc = subprocess.Popen(cmd, stdin=stdin_fd, start_new_session=True)
+if kind == "socket":
+    child.close()
+else:
+    os.close(stdin_fd)
+try:
+    rc = proc.wait(timeout=timeout)
+except subprocess.TimeoutExpired:
+    os.killpg(proc.pid, signal.SIGKILL)
+    proc.wait()
+    print("hook hung on open %s stdin after %.1fs" % (kind, timeout), file=sys.stderr)
+    rc = 124
+finally:
+    if kind == "socket":
+        keep_open.close()
+    else:
+        os.close(keep_open)
+sys.exit(rc)
+'
+open_stdin() { python3 -c "$OPEN_STDIN_RUN" "$@"; }
+
 apple_tree() { printf 'apple,j316s\0apple,t6000\0apple,arm-platform\0'; }
 live_is_mac() {
   local source
   for source in /proc/device-tree/compatible /sys/firmware/devicetree/base/compatible; do
-    [[ -r $source ]] && tr '\0' '\n' <"$source" | grep -q '^apple,' && return 0
+    [[ -r $source ]] && tr '\0' '\n' <"$source" | grep '^apple,' >/dev/null && return 0
   done
   return 1
 }
@@ -324,32 +365,43 @@ status() {
 
 for m in x86 generic-aarch64 qualcomm; do
   [[ $(on "$m" status bash "$GATE" --mac) == 1 ]] || fail "$m is not a Mac"
-  [[ $(printf 'a\nb\n' | on "$m" bash "$GATE" cat) == $'a\nb' ]] || fail "$m runs Limine's hooks with their targets"
+  [[ $(printf 'a\nb\n' | on "$m" bash "$GATE" --needs-targets cat) == $'a\nb' ]] || fail "$m runs Limine's hooks with their targets"
   [[ $(on "$m" status bash "$GATE" bash -c 'exit 7' </dev/null) == 7 ]] || fail "$m keeps the hook's status"
-  [[ -z $(printf 'a\n' | on "$m" bash "$GATE" --mac cat 2>&1) ]] || fail "$m skips the Mac's hooks quietly"
+  [[ -z $(printf 'a\n' | on "$m" bash "$GATE" --mac --needs-targets cat 2>&1) ]] || fail "$m skips the Mac's hooks quietly"
   [[ $(on "$m" bash "$GATE" --not-mac echo ran </dev/null) == ran ]] || fail "$m deploys Limine's EFI binary"
 done
 for m in mac-dormant mac-marker-only mac-active; do
   [[ $(on "$m" status bash "$GATE" --mac) == 0 ]] || fail "$m is a Mac"
-  [[ $(printf 'a\n' | on "$m" bash "$GATE" --mac cat) == a ]] || fail "$m runs the Mac's hooks with their targets"
+  [[ $(printf 'a\n' | on "$m" bash "$GATE" --mac --needs-targets cat) == a ]] || fail "$m runs the Mac's hooks with their targets"
   [[ -z $(printf 'a\n' | on "$m" bash "$GATE" --not-mac cat 2>&1) ]] || fail "$m leaves Limine's EFI binary to omarchy-mac-boot"
 done
 for m in mac-dormant mac-marker-only; do
-  out=$(printf 'usr/lib/modules/7.1.0/modules.builtin\n' | on "$m" bash "$GATE" bash -c 'echo ran; exit 100' 2>&1) ||
+  out=$(printf 'usr/lib/modules/7.1.0/modules.builtin\n' | on "$m" bash "$GATE" --needs-targets bash -c 'echo ran; exit 100' 2>&1) ||
     fail "$m passes over Limine's hooks successfully"
   [[ -z $out ]] || fail "$m passes over Limine's hooks quietly" "$out"
   [[ -z $(on "$m" bash "$GATE" echo ran <&- 2>&1) ]] || fail "$m passes over a hook without targets"
 done
 # A linux-firmware upgrade streams thousands of targets, more than a socket holds.
 many_targets() { printf 'usr/lib/firmware/fixture/%s.bin\n' $(seq 60000); }
-many_targets | on mac-dormant socket_feed bash "$GATE" true || fail "a dormant Mac reads every target of a hook it passes over"
-many_targets | on x86 socket_feed bash "$GATE" --mac true || fail "other machines read every target of the Mac's hooks"
-many_targets | on mac-active socket_feed bash "$GATE" --not-mac true || fail "a Mac reads every target of the deploy hook"
-many_targets | on mac-dormant bash "$GATE" true || fail "a dormant Mac reads every target piped to a hook it passes over"
-[[ $(printf 'a\n' | on mac-active bash "$GATE" bash -c 'echo "ran $1"; cat' _ post) == $'ran post\na' ]] ||
+many_targets | on mac-dormant socket_feed bash "$GATE" --needs-targets true || fail "a dormant Mac reads every target of a NeedsTargets hook it passes over"
+many_targets | on x86 socket_feed bash "$GATE" --mac --needs-targets true || fail "other machines read every target of the Mac's NeedsTargets hooks"
+many_targets | on mac-active socket_feed bash "$GATE" --not-mac --needs-targets true || fail "a Mac reads every target of a --not-mac NeedsTargets hook"
+many_targets | on mac-dormant bash "$GATE" --needs-targets true || fail "a dormant Mac reads every target piped to a NeedsTargets hook it passes over"
+# Without --needs-targets, neither a skipped hook nor an executed target script
+# may block on an open inherited pipe, socket, or PTY.
+for kind in pipe socket pty; do
+  on mac-dormant open_stdin "$kind" 3 bash "$GATE" true || fail "mac-dormant skips non-NeedsTargets hook without hanging on open $kind"
+  on mac-dormant open_stdin "$kind" 3 bash "$GATE" --no-targets true || fail "mac-dormant skips --no-targets hook without hanging on open $kind"
+  on mac-active open_stdin "$kind" 3 bash "$GATE" --not-mac true || fail "mac-active skips --not-mac hook without hanging on open $kind"
+  on x86 open_stdin "$kind" 3 bash "$GATE" --mac true || fail "x86 skips --mac hook without hanging on open $kind"
+  on mac-active open_stdin "$kind" 3 bash "$GATE" cat || fail "mac-active runs non-NeedsTargets command with /dev/null on open $kind"
+  on generic-aarch64 open_stdin "$kind" 3 bash "$GATE" --not-mac cat || fail "generic-aarch64 runs --not-mac command with /dev/null on open $kind"
+done
+[[ $(printf 'a\n' | on mac-active bash "$GATE" --needs-targets bash -c 'echo "ran $1"; cat' _ post) == $'ran post\na' ]] ||
   fail "an active Mac runs Limine's hooks with their arguments and targets"
 [[ $(on mac-active status bash "$GATE" bash -c 'exit 7' </dev/null) == 7 ]] || fail "an active Mac keeps the hook's status"
 [[ $(on x86 status bash "$GATE" </dev/null 2>/dev/null) == 2 ]] || fail "the gate needs a command"
+[[ $(on mac-dormant status bash "$GATE" --mac --needs-targets </dev/null 2>/dev/null) == 2 ]] || fail "--mac --needs-targets requires a command"
 pass "the gate runs Limine's hooks everywhere but a Mac that has not activated Limine"
 
 # ---------------------------------------------------------------------------
@@ -421,6 +473,8 @@ run_hook() {
   done
   if ((needs)); then
     printf '%s\n' "${matched[@]}" | LC_ALL=C sort -u | socket_feed "${command[@]}"
+  elif [[ -n ${NON_TARGET_STDIN:-} ]]; then
+    open_stdin "$NON_TARGET_STDIN" 3 "${command[@]}"
   else
     "${command[@]}" <&-
   fi
@@ -473,12 +527,17 @@ limine_kernel=$'limine-mkinitcpio-remove pre\n  usr/lib/modules/7.0.0-asahi/modu
 stock_kernel=$'mkinitcpio install\n  usr/lib/modules/7.1.0-asahi/vmlinuz'
 limine_firmware=$'limine-mkinitcpio-install\n  usr/lib/firmware/brcm/fixture.bin'
 stock_firmware=$'mkinitcpio install\n  usr/lib/firmware/brcm/fixture.bin'
+limine_modprobe=$'limine-mkinitcpio-install\n  usr/lib/modprobe.d/'
 stock_modprobe=$'mkinitcpio install\n  usr/lib/modprobe.d/'
 
 declare -A want=(
+  [kernel/x86]=$limine_kernel
+  [firmware/x86]=$limine_firmware
+  [modprobe/x86]=''
+  [limine/x86]='limine-install'
   [kernel/other]=$limine_kernel
   [firmware/other]=$limine_firmware
-  [modprobe/other]=''
+  [modprobe/other]=$limine_modprobe
   [limine/other]='limine-install'
   [kernel/mac-dormant]=$stock_kernel
   [firmware/mac-dormant]=$stock_firmware
@@ -486,20 +545,20 @@ declare -A want=(
   [limine/mac-dormant]=''
   [kernel/mac-active]=$'limine-mkinitcpio-remove pre\n  usr/lib/modules/7.0.0-asahi/modules.builtin\nlimine-mkinitcpio-remove post\n'"$stock_kernel"$'\nlimine-mkinitcpio-install\n  usr/lib/modules/7.1.0-asahi/modules.builtin'
   [firmware/mac-active]=$stock_firmware$'\n'$limine_firmware
-  [modprobe/mac-active]=$stock_modprobe
+  [modprobe/mac-active]=$stock_modprobe$'\n'$limine_modprobe
   [limine/mac-active]=''
 )
 want[kernel/mac-marker-only]=${want[kernel/mac-dormant]}
 
 for name in kernel firmware modprobe limine; do
   got=$(replay x86_64 x86 "$name")
-  [[ $got == "${want[$name/other]}" ]] || fail "x86_64: $name transaction runs upstream's hooks" "$got"
+  [[ $got == "${want[$name/x86]}" ]] || fail "x86_64: $name transaction runs upstream's hooks" "$got"
   for m in generic-aarch64 qualcomm; do
     got=$(replay aarch64 "$m" "$name")
-    [[ $got == "${want[$name/other]}" ]] || fail "aarch64 $m: $name transaction runs as on x86_64" "$got"
+    [[ $got == "${want[$name/other]}" ]] || fail "aarch64 $m: $name transaction runs aarch64 Limine hooks" "$got"
   done
 done
-pass "x86_64, generic aarch64 and Snapdragon transactions run Limine's hooks as upstream ships them"
+pass "x86_64 runs upstream's hooks; generic aarch64 and Snapdragon run Limine's hooks with synced triggers"
 
 for m in mac-dormant mac-marker-only mac-active; do
   for name in kernel firmware modprobe limine; do
@@ -509,6 +568,137 @@ for m in mac-dormant mac-marker-only mac-active; do
   done
 done
 pass "a dormant Mac defers to mkinitcpio's own hook; an active Mac also writes Limine's entries after it"
+
+# Regression: real libalpm leaves non-NeedsTargets hooks inheriting pacman's
+# stdin. Verify both non-NeedsTargets hooks (90-limine-mkinitcpio-remove-post
+# and 80-limine-efi-deploy) finish cleanly with an open pipe, socket, or PTY
+# across dormant/active Macs and generic aarch64 without hanging.
+for kind in pipe socket pty; do
+  for m in mac-dormant mac-marker-only mac-active generic-aarch64; do
+    for name in kernel limine; do
+      case $m in
+      mac-marker-only) key=$name/mac-dormant ;;
+      generic-aarch64) key=$name/other ;;
+      *) key=$name/$m ;;
+      esac
+      got=$(NON_TARGET_STDIN=$kind replay aarch64 "$m" "$name")
+      [[ $got == "${want[$key]}" ]] || fail "aarch64 $m ($kind stdin): $name transaction" "$got"
+    done
+  done
+done
+pass "non-NeedsTargets hooks never hang on open pipe, socket, or PTY stdin"
+
+# ---------------------------------------------------------------------------
+# Device trees, hardware IDs and synced mkinitcpio path triggers: a package
+# that brings only these reaches the UKIs on aarch64 through Limine's kernel
+# hook, installed, upgraded or removed. x86_64 keeps upstream's hook, and a
+# Mac that has not activated Limine runs only its own mkinitcpio hook.
+arm_hook=$PKG_ARM/etc/pacman.d/hooks/90-mkinitcpio-install.hook
+upstream_install_hook=$upstream_hook/etc/pacman.d/hooks/90-mkinitcpio-install.hook
+first_path_targets() {
+  awk '
+    /^\[Trigger\]$/ { block++; next }
+    /^\[/ { if (block == 1) exit }
+    block == 1 && /^Type = / { type = substr($0, 8); next }
+    block == 1 && /^Target = / { targets[++n] = substr($0, 10) }
+    END {
+      if (type != "Path" || n == 0) exit 1
+      for (i = 1; i <= n; i++) print targets[i]
+    }
+  ' "$1"
+}
+mapfile -t mac_first_targets < <(first_path_targets "$RECIPE/mkinitcpio-install.hook")
+((${#mac_first_targets[@]} > 0)) || fail "mkinitcpio-install.hook defines first-block Path targets"
+mapfile -t arm_first_targets < <(first_path_targets "$arm_hook")
+((${#arm_first_targets[@]} > 0)) || fail "aarch64's Limine kernel hook defines first-block Path targets"
+mapfile -t upstream_first_targets < <(first_path_targets "$upstream_install_hook")
+((${#upstream_first_targets[@]} > 0)) || fail "upstream's Limine kernel hook defines first-block Path targets"
+
+declare -A arm_first_count=() upstream_first_have=()
+for target in "${arm_first_targets[@]}"; do
+  arm_first_count[$target]=$((${arm_first_count[$target]:-0} + 1))
+done
+for target in "${upstream_first_targets[@]}"; do
+  upstream_first_have[$target]=1
+done
+
+added_lines=('Target = boot/dtbs/*' 'Target = usr/lib/systemd/boot/hwids/*')
+for target in "${mac_first_targets[@]}"; do
+  [[ $target == *vmlinuz* ]] && continue
+  [[ ${arm_first_count[$target]:-0} == 1 ]] ||
+    fail "aarch64's Limine kernel hook includes first-block 'Target = $target' once"
+  if [[ -z ${upstream_first_have[$target]+x} ]]; then
+    added_lines+=("Target = $target")
+  fi
+done
+! grep -q '^Target = .*vmlinuz' "$arm_hook" || fail "aarch64's Limine kernel hook keeps modules.builtin, not vmlinuz"
+diff <(grep -v '^Exec = ' "$upstream_install_hook") \
+  <(grep -v '^Exec = ' "$arm_hook" | grep -vFx -f <(printf '%s\n' "${added_lines[@]}")) >/dev/null ||
+  fail "aarch64's Limine kernel hook is upstream's with the gate, dtb/hwid and synced mkinitcpio targets added"
+[[ $(sed -n '/^Target = usr\/lib\/firmware\/\*$/{n;p;n;p;}' "$arm_hook") == $'Target = boot/dtbs/*\nTarget = usr/lib/systemd/boot/hwids/*' ]] ||
+  fail "the device tree and hardware ID targets follow the firmware target"
+pass "aarch64's Limine kernel hook watches device trees, hardware IDs and synced mkinitcpio path targets"
+
+transaction modprobe-install \
+  'Install Path usr/lib/modprobe.d/' \
+  'Install Path usr/lib/modprobe.d/probe.conf' \
+  'Install Package modprobe-probe'
+transaction modprobe-remove \
+  'Remove Path usr/lib/modprobe.d/' \
+  'Remove Path usr/lib/modprobe.d/probe.conf' \
+  'Remove Package modprobe-probe'
+transaction udev 'Upgrade Path usr/lib/systemd/systemd-udevd' 'Upgrade Package systemd'
+transaction cryptsetup-lib 'Upgrade Path usr/lib/libcryptsetup.so' 'Upgrade Package cryptsetup'
+transaction p11-kit 'Upgrade Path usr/lib/libp11-kit.so' 'Upgrade Package libp11-kit'
+transaction mdadm 'Upgrade Path usr/bin/mdadm' 'Upgrade Package mdadm'
+
+declare -A synced_target=(
+  [modprobe-install]='usr/lib/modprobe.d/'
+  [modprobe-remove]='usr/lib/modprobe.d/'
+  [udev]='usr/lib/systemd/systemd-udevd'
+  [cryptsetup-lib]='usr/lib/libcryptsetup.so'
+  [p11-kit]='usr/lib/libp11-kit.so'
+  [mdadm]='usr/bin/mdadm'
+)
+for name in modprobe-install modprobe-remove udev cryptsetup-lib p11-kit mdadm; do
+  target=${synced_target[$name]}
+  got=$(replay x86_64 x86 "$name")
+  [[ -z $got ]] || fail "x86_64: $name transaction runs no hook" "$got"
+  for m in generic-aarch64 qualcomm; do
+    got=$(replay aarch64 "$m" "$name")
+    [[ $got == $'limine-mkinitcpio-install\n  '"$target" ]] ||
+      fail "aarch64 $m: $name transaction rebuilds the UKIs" "$got"
+  done
+  got=$(replay aarch64 mac-dormant "$name")
+  [[ $got == $'mkinitcpio install\n  '"$target" ]] ||
+    fail "mac-dormant: $name transaction runs only mkinitcpio's hook" "$got"
+  got=$(replay aarch64 mac-active "$name")
+  [[ $got == $'mkinitcpio install\n  '"$target"$'\nlimine-mkinitcpio-install\n  '"$target" ]] ||
+    fail "mac-active: $name transaction runs mkinitcpio's hook then Limine's" "$got"
+done
+pass "on aarch64 modprobe.d (install/remove), udevd, cryptsetup, p11-kit and mdadm rebuild the UKIs; x86_64 stays upstream"
+
+dtb=boot/dtbs/linux-omarchy/qcom/x1e80100-fixture.dtb
+hwid=usr/lib/systemd/boot/hwids/aa64/linux-omarchy/x1e80100-fixture.json
+transaction trees "Upgrade Path $dtb" 'Upgrade Package linux-omarchy-dtbs'
+transaction hwids "Install Path $hwid" 'Upgrade Package linux-omarchy-dtbs'
+transaction trees-removed "Remove Path $hwid" "Remove Path $dtb" 'Remove Package linux-omarchy-dtbs'
+declare -A want_trees=(
+  [trees]=$'limine-mkinitcpio-install\n  '"$dtb"
+  [hwids]=$'limine-mkinitcpio-install\n  '"$hwid"
+  [trees-removed]=$'limine-mkinitcpio-install\n  '"$dtb"$'\n  '"$hwid"
+)
+for name in trees hwids trees-removed; do
+  got=$(replay x86_64 x86 "$name")
+  [[ -z $got ]] || fail "x86_64: $name transaction runs no hook" "$got"
+  for m in generic-aarch64 qualcomm mac-active; do
+    got=$(replay aarch64 "$m" "$name")
+    [[ $got == "${want_trees[$name]}" ]] || fail "aarch64 $m: $name transaction rebuilds the UKIs" "$got"
+  done
+  got=$(replay aarch64 mac-dormant "$name")
+  [[ -z $got ]] || fail "mac-dormant: $name transaction runs no hook" "$got"
+done
+pass "on aarch64 a device tree or hardware ID change alone rebuilds the UKIs; x86_64 and a dormant Mac run nothing"
 
 # ---------------------------------------------------------------------------
 # The wrapper, as sudo mkinitcpio -P and mkinitcpio's hook script call it
