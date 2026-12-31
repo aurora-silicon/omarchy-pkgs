@@ -1,0 +1,552 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DjDeveloperr <hey@djdev.me>
+Date: Wed, 23 Dec 2026 00:39:55 -0500
+Subject: [PATCH] drm: allow scaling, positioning and YCbCr colors for the
+ output's buffer
+
+A buffer was always put on the primary plane unscaled at 0,0, and nothing
+set the plane's COLOR_ENCODING. That's enough for a swapchain, but a video
+on direct scanout is rarely the size of the mode, and is shown with whatever
+matrix the driver defaults to.
+
+Add COutputState::setBufferView(), which takes the part of the buffer to
+show, where to show it, and the YCbCr encoding and range. It belongs to the
+buffer, so setBuffer() resets it. Commits without a view send the same plane
+properties as before.
+
+A view that can't be honored fails the commit, so test() can be used to
+probe for it: without atomic, with a multi-gpu blit, on a plane without the
+requested encoding or range, and on the wayland and headless backends.
+
+Don't replace a buffer that has a destination when only the format changes,
+and don't derive max_bpc from a YCbCr buffer. The plane converts it to RGB,
+and changing max_bpc can cause a full modeset.
+
+Signed-off-by: DjDeveloperr <hey@djdev.me>
+---
+ include/aquamarine/backend/DRM.hpp        | 17 +++++-
+ include/aquamarine/backend/drm/Atomic.hpp |  2 +-
+ include/aquamarine/output/Output.hpp      | 24 ++++++++
+ src/backend/Headless.cpp                  |  5 +-
+ src/backend/Wayland.cpp                   |  7 ++-
+ src/backend/drm/DRM.cpp                   | 25 ++++++--
+ src/backend/drm/Props.cpp                 | 13 +++++
+ src/backend/drm/Props.hpp                 |  1 +
+ src/backend/drm/impl/Atomic.cpp           | 69 ++++++++++++++++++-----
+ src/include/FormatUtils.hpp               |  1 +
+ src/output/Output.cpp                     |  7 ++-
+ src/utils/FormatUtils.cpp                 | 36 ++++++++++++
+ tests/Output.cpp                          | 17 ++++++
+ 13 files changed, 201 insertions(+), 23 deletions(-)
+
+diff --git a/include/aquamarine/backend/DRM.hpp b/include/aquamarine/backend/DRM.hpp
+index 281f13f..625de1e 100644
+--- a/include/aquamarine/backend/DRM.hpp
++++ b/include/aquamarine/backend/DRM.hpp
+@@ -95,6 +95,9 @@ namespace Aquamarine {
+         // true if the original buffer is gone and this has been released.
+         bool dead = false;
+ 
++        // how the primary plane was last told to show this
++        SOutputBufferView view;
++
+       private:
+         CDRMFB(Hyprutils::Memory::CSharedPointer<IBuffer> buffer_, Hyprutils::Memory::CWeakPointer<CDRMBackend> backend_);
+         uint32_t submitBuffer();
+@@ -150,8 +153,9 @@ namespace Aquamarine {
+                 uint32_t hotspot_y;
+                 uint32_t in_fence_fd;
+                 uint32_t color_range;
++                uint32_t color_encoding;
+             } values;
+-            uint32_t props[18] = {0};
++            uint32_t props[19] = {0};
+         };
+         UDRMPlaneProps props;
+ 
+@@ -164,6 +168,17 @@ namespace Aquamarine {
+             uint32_t props[2] = {0};
+         };
+         UDRMPlaneColorRange colorRange;
++
++        // 0 is a valid enum value, so the ones the driver doesn't have are UINT32_MAX
++        union UDRMPlaneColorEncoding {
++            struct {
++                uint32_t BT601;
++                uint32_t BT709;
++                uint32_t BT2020;
++            } values;
++            uint32_t props[3] = {UINT32_MAX, UINT32_MAX, UINT32_MAX};
++        };
++        UDRMPlaneColorEncoding colorEncoding;
+     };
+ 
+     struct SDRMCRTC {
+diff --git a/include/aquamarine/backend/drm/Atomic.hpp b/include/aquamarine/backend/drm/Atomic.hpp
+index 735f95d..6f66b9f 100644
+--- a/include/aquamarine/backend/drm/Atomic.hpp
++++ b/include/aquamarine/backend/drm/Atomic.hpp
+@@ -44,7 +44,7 @@ namespace Aquamarine {
+         bool         addRaw(uint32_t id, uint32_t prop, uint64_t val) noexcept;
+         SAsyncResult submitAsync(int drmFD, uint32_t flags, uint64_t commitID) noexcept;
+         void         planeProps(Hyprutils::Memory::CSharedPointer<SDRMPlane> plane, Hyprutils::Memory::CSharedPointer<CDRMFB> fb, uint32_t crtc, Hyprutils::Math::Vector2D pos,
+-                                eOutputColorRange colorRange = AQ_OUTPUT_COLOR_RANGE_AUTO);
++                                eOutputColorRange colorRange = AQ_OUTPUT_COLOR_RANGE_AUTO, const SOutputBufferView& view = {});
+         void         planePropsPos(Hyprutils::Memory::CSharedPointer<SDRMPlane> plane, Hyprutils::Math::Vector2D pos);
+ 
+         void         rollback(SDRMConnectorCommitData& data);
+diff --git a/include/aquamarine/output/Output.hpp b/include/aquamarine/output/Output.hpp
+index f38dbe6..97134f5 100644
+--- a/include/aquamarine/output/Output.hpp
++++ b/include/aquamarine/output/Output.hpp
+@@ -46,6 +46,28 @@ namespace Aquamarine {
+         AQ_OUTPUT_COLOR_RANGE_LIMITED,  // force limited (16-235) range
+     };
+ 
++    enum eOutputColorEncoding : uint32_t {
++        AQ_OUTPUT_COLOR_ENCODING_AUTO = 0, // leave the driver default
++        AQ_OUTPUT_COLOR_ENCODING_BT601,
++        AQ_OUTPUT_COLOR_ENCODING_BT709,
++        AQ_OUTPUT_COLOR_ENCODING_BT2020,
++    };
++
++    // How the output's buffer gets shown. Backends which can't do what a non-default view asks for fail the commit.
++    struct SOutputBufferView {
++        Hyprutils::Math::CBox source;      // the part of the buffer to show, in buffer pixels. Empty for the entire buffer.
++        Hyprutils::Math::CBox destination; // where to show it on the output, in mode pixels. Empty for unscaled at 0,0. Anything around it is black.
++
++        // YCbCr buffers only
++        eOutputColorEncoding colorEncoding = AQ_OUTPUT_COLOR_ENCODING_AUTO;
++        eOutputColorRange    colorRange    = AQ_OUTPUT_COLOR_RANGE_AUTO;
++
++        bool                 operator==(const SOutputBufferView& other) const = default;
++        bool                 isDefault() const {
++            return *this == SOutputBufferView{};
++        }
++    };
++
+     class IOutput;
+ 
+     class COutputState {
+@@ -89,6 +111,7 @@ namespace Aquamarine {
+             hdr_output_metadata                            hdrMetadata    = {};
+             uint16_t                                       contentType    = DRM_MODE_CONTENT_TYPE_GRAPHICS;
+             eOutputColorRange                              colorRange     = AQ_OUTPUT_COLOR_RANGE_AUTO;
++            SOutputBufferView                              bufferView;
+         };
+ 
+         class CSnapshot {
+@@ -129,6 +152,7 @@ namespace Aquamarine {
+         void                  setCustomMode(Hyprutils::Memory::CSharedPointer<SOutputMode> mode);
+         void                  setFormat(uint32_t drmFormat);
+         void                  setBuffer(Hyprutils::Memory::CSharedPointer<IBuffer> buffer);
++        void                  setBufferView(const SOutputBufferView& view); // belongs to the current buffer, setBuffer() resets it
+         void                  setExplicitInFence(int32_t fenceFD); // -1 removes
+         void                  enableExplicitOutFenceForNextCommit();
+         void                  resetExplicitFences();
+diff --git a/src/backend/Headless.cpp b/src/backend/Headless.cpp
+index 179b850..a68b369 100644
+--- a/src/backend/Headless.cpp
++++ b/src/backend/Headless.cpp
+@@ -26,6 +26,9 @@ Aquamarine::CHeadlessOutput::~CHeadlessOutput() {
+ 
+ bool Aquamarine::CHeadlessOutput::commit() {
+     const auto snapshot = state->snapshot();
++    if (!snapshot.state().bufferView.isDefault())
++        return false;
++
+     events.commit.emit();
+     state->consume(snapshot);
+     needsFrame = false;
+@@ -34,7 +37,7 @@ bool Aquamarine::CHeadlessOutput::commit() {
+ }
+ 
+ bool Aquamarine::CHeadlessOutput::test() {
+-    return true;
++    return state->state().bufferView.isDefault();
+ }
+ 
+ std::vector<SDRMFormat> Aquamarine::CHeadlessOutput::getRenderFormats() {
+diff --git a/src/backend/Wayland.cpp b/src/backend/Wayland.cpp
+index 8905adc..de352bf 100644
+--- a/src/backend/Wayland.cpp
++++ b/src/backend/Wayland.cpp
+@@ -611,7 +611,7 @@ bool Aquamarine::CWaylandOutput::destroy() {
+ }
+ 
+ bool Aquamarine::CWaylandOutput::test() {
+-    return true; // TODO:
++    return state->state().bufferView.isDefault(); // TODO:
+ }
+ 
+ bool Aquamarine::CWaylandOutput::commit() {
+@@ -619,6 +619,11 @@ bool Aquamarine::CWaylandOutput::commit() {
+     const auto& STATE     = snapshot.state();
+     Vector2D    pixelSize = {};
+ 
++    if (!STATE.bufferView.isDefault()) {
++        backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: buffer views are not supported", name));
++        return false;
++    }
++
+     if (STATE.customMode)
+         pixelSize = STATE.customMode->pixelSize;
+     else if (STATE.mode)
+diff --git a/src/backend/drm/DRM.cpp b/src/backend/drm/DRM.cpp
+index 8aca45e..9464c52 100644
+--- a/src/backend/drm/DRM.cpp
++++ b/src/backend/drm/DRM.cpp
+@@ -1662,6 +1662,8 @@ bool Aquamarine::SDRMPlane::init(drmModePlane* plane) {
+ 
+     if (props.values.color_range)
+         getDRMPlaneColorRange(backend->gpu->fd, props.values.color_range, &colorRange);
++    if (props.values.color_encoding)
++        getDRMPlaneColorEncoding(backend->gpu->fd, props.values.color_encoding, &colorEncoding);
+ 
+     if (!getDRMProp(backend->gpu->fd, id, props.values.type, &type))
+         return false;
+@@ -2193,6 +2195,9 @@ void Aquamarine::SDRMConnector::applyCommit(SDRMConnectorCommitData& data) {
+     const bool enable         = data.enabled && data.mainFB;
+     const bool updatesPrimary = data.modeset || (data.committed & COutputState::AQ_OUTPUT_STATE_BUFFER);
+ 
++    if (enable)
++        data.mainFB->view = data.outputState.bufferView;
++
+     const auto retireBack = [&data](const SP<SDRMPlane>& plane) {
+         if (plane->back && plane->back != plane->front)
+             data.retiredFBs.emplace_back(std::move(plane->back));
+@@ -2583,6 +2588,12 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
+         return false;
+     }
+ 
++    // the legacy api can't express a view, and a blit would drop the buffer's own format, which the view's colors are for.
++    if (!STATE.bufferView.isDefault() && (!backend->atomic || backend->shouldBlit())) {
++        backend->backend->log(AQ_LOG_DEBUG, "drm: Cannot commit a buffer view without atomic or with a blit");
++        return false;
++    }
++
+     // If we are changing the rendering format, we may need to reconfigure the output (aka modeset)
+     // which may result in some glitches
+     const bool NEEDS_RECONFIG = SNAPSHOT.needsReconfig();
+@@ -2773,12 +2784,16 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
+     // so drivers without plane scaling (e.g. virtio-gpu) reject stale-size buffers,
+     // making larger modes unreachable.
+     // If the consumer already reconfigured the swapchain to the new size, attach a fresh buffer from it.
+-    bool acquiredModesetBuffer = false;
+-    if (data.modeset && data.mainFB && swapchain && data.mainFB->buffer->size != MODE->pixelSize && swapchain->currentOptions().size == MODE->pixelSize) {
++    // A buffer with its own destination isn't expected to match the mode, unless it's the mode that changes under it.
++    const bool HAS_DESTINATION       = !STATE.bufferView.destination.empty() && !(COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_MODE);
++    bool       acquiredModesetBuffer = false;
++    if (data.modeset && data.mainFB && swapchain && !HAS_DESTINATION && data.mainFB->buffer->size != MODE->pixelSize && swapchain->currentOptions().size == MODE->pixelSize) {
+         if (auto newBuf = swapchain->next(nullptr); newBuf) {
+             if (auto newFB = CDRMFB::create(newBuf, backend, nullptr); newFB && !newFB->dead) {
+-                data.mainFB           = newFB;
+-                acquiredModesetBuffer = true;
++                data.mainFB                 = newFB;
++                data.outputState.bufferView = {};
++                data.outputState.drmFormat  = newBuf->dmabuf().format;
++                acquiredModesetBuffer       = true;
+             } else
+                 swapchain->rollback();
+         }
+@@ -3095,6 +3110,8 @@ Aquamarine::IOutput::SCommitSubmission Aquamarine::CDRMOutput::commitAsync(const
+         return {.error = EINVAL};
+     if (STATE.buffer->attachments.has<CDRMBufferUnimportable>())
+         return {.error = EINVAL};
++    if (!STATE.bufferView.isDefault() && backend->shouldBlit())
++        return {.error = ENOTSUP};
+     if (STATE.adaptiveSync && !(CAPABILITIES & AQ_OUTPUT_COMMIT_CAPABILITY_VRR))
+         return {.error = ENOTSUP};
+     if (STATE.presentationMode == AQ_OUTPUT_PRESENTATION_IMMEDIATE && !(CAPABILITIES & AQ_OUTPUT_COMMIT_CAPABILITY_TEARING))
+diff --git a/src/backend/drm/Props.cpp b/src/backend/drm/Props.cpp
+index 4c1e3cf..9aa8ddd 100644
+--- a/src/backend/drm/Props.cpp
++++ b/src/backend/drm/Props.cpp
+@@ -57,6 +57,7 @@ static const struct prop_info crtc_info[] = {
+ 
+ static const struct prop_info plane_info[] = {
+ #define INDEX(name) (offsetof(SDRMPlane::UDRMPlaneProps, values.name) / sizeof(uint32_t))
++    {.name = "COLOR_ENCODING", .index = INDEX(color_encoding)},
+     {.name = "COLOR_RANGE", .index = INDEX(color_range)},
+     {.name = "CRTC_H", .index = INDEX(crtc_h)},
+     {.name = "CRTC_ID", .index = INDEX(crtc_id)},
+@@ -85,6 +86,14 @@ static const struct prop_info colorrange_info[] = {
+ #undef INDEX
+ };
+ 
++static const struct prop_info colorencoding_info[] = {
++#define INDEX(name) (offsetof(SDRMPlane::UDRMPlaneColorEncoding, values.name) / sizeof(uint32_t))
++    {.name = "ITU-R BT.2020 YCbCr", .index = INDEX(BT2020)},
++    {.name = "ITU-R BT.601 YCbCr", .index = INDEX(BT601)},
++    {.name = "ITU-R BT.709 YCbCr", .index = INDEX(BT709)},
++#undef INDEX
++};
++
+ namespace Aquamarine {
+ 
+     static int comparePropInfo(const void* arg1, const void* arg2) {
+@@ -151,6 +160,10 @@ namespace Aquamarine {
+         return scanPropertyEnum(fd, id, out->props, colorrange_info, sizeof(colorrange_info) / sizeof(colorrange_info[0]));
+     }
+ 
++    bool getDRMPlaneColorEncoding(int fd, uint32_t id, SDRMPlane::UDRMPlaneColorEncoding* out) {
++        return scanPropertyEnum(fd, id, out->props, colorencoding_info, sizeof(colorencoding_info) / sizeof(colorencoding_info[0]));
++    }
++
+     bool getDRMProp(int fd, uint32_t obj, uint32_t prop, uint64_t* ret) {
+         drmModeObjectProperties* props = drmModeObjectGetProperties(fd, obj, DRM_MODE_OBJECT_ANY);
+         if (!props)
+diff --git a/src/backend/drm/Props.hpp b/src/backend/drm/Props.hpp
+index 6b5a626..3aabc6d 100644
+--- a/src/backend/drm/Props.hpp
++++ b/src/backend/drm/Props.hpp
+@@ -8,6 +8,7 @@ namespace Aquamarine {
+     bool  getDRMCRTCProps(int fd, uint32_t id, SDRMCRTC::UDRMCRTCProps* out);
+     bool  getDRMPlaneProps(int fd, uint32_t id, SDRMPlane::UDRMPlaneProps* out);
+     bool  getDRMPlaneColorRange(int fd, uint32_t id, SDRMPlane::UDRMPlaneColorRange* out);
++    bool  getDRMPlaneColorEncoding(int fd, uint32_t id, SDRMPlane::UDRMPlaneColorEncoding* out);
+     bool  getDRMProp(int fd, uint32_t obj, uint32_t prop, uint64_t* ret);
+     void* getDRMPropBlob(int fd, uint32_t obj, uint32_t prop, size_t* ret_len);
+     char* getDRMPropEnum(int fd, uint32_t obj, uint32_t prop_id);
+diff --git a/src/backend/drm/impl/Atomic.cpp b/src/backend/drm/impl/Atomic.cpp
+index e47781b..0d93116 100644
+--- a/src/backend/drm/impl/Atomic.cpp
++++ b/src/backend/drm/impl/Atomic.cpp
+@@ -1,5 +1,6 @@
+ #include <aquamarine/backend/drm/Atomic.hpp>
+ #include <cerrno>
++#include <cmath>
+ #include <cstdint>
+ #include <cstring>
+ #include <drm_mode.h>
+@@ -9,6 +10,7 @@
+ #include <sstream>
+ #include <optional>
+ #include "Shared.hpp"
++#include "FormatUtils.hpp"
+ #include "aquamarine/output/Output.hpp"
+ 
+ using namespace Aquamarine;
+@@ -121,7 +123,7 @@ bool Aquamarine::CDRMAtomicRequest::restateConnectors(SP<SDRMConnector> self) {
+             // head we are restating rather than ours.
+             const auto saved = conn;
+             conn             = c;
+-            planeProps(c->crtc->primary, c->crtc->primary->front, c->crtc->id, {}, c->atomic.colorRange);
++            planeProps(c->crtc->primary, c->crtc->primary->front, c->crtc->id, {}, c->atomic.colorRange, c->crtc->primary->front->view);
+             conn = saved;
+         }
+ 
+@@ -167,7 +169,7 @@ CDRMAtomicRequest::SAsyncResult Aquamarine::CDRMAtomicRequest::submitAsync(int d
+ }
+ 
+ void Aquamarine::CDRMAtomicRequest::planeProps(Hyprutils::Memory::CSharedPointer<SDRMPlane> plane, Hyprutils::Memory::CSharedPointer<CDRMFB> fb, uint32_t crtc,
+-                                               Hyprutils::Math::Vector2D pos, eOutputColorRange colorRange) {
++                                               Hyprutils::Math::Vector2D pos, eOutputColorRange colorRange, const SOutputBufferView& view) {
+ 
+     if (failed)
+         return;
+@@ -187,17 +189,50 @@ void Aquamarine::CDRMAtomicRequest::planeProps(Hyprutils::Memory::CSharedPointer
+                                    plane->props.values.src_y, plane->props.values.src_w, plane->props.values.src_h, plane->props.values.crtc_w, plane->props.values.crtc_h,
+                                    plane->props.values.fb_id, plane->props.values.crtc_id)));
+ 
++    const CBox SOURCE      = view.source.empty() ? CBox{{}, fb->buffer->size} : view.source;
++    const CBox DESTINATION = view.destination.empty() ? CBox{pos, SOURCE.size()} : view.destination;
++
+     // src_ are 16.16 fixed point (lol)
+-    add(plane->id, plane->props.values.src_x, 0);
+-    add(plane->id, plane->props.values.src_y, 0);
+-    add(plane->id, plane->props.values.src_w, ((uint64_t)fb->buffer->size.x) << 16);
+-    add(plane->id, plane->props.values.src_h, ((uint64_t)fb->buffer->size.y) << 16);
+-    add(plane->id, plane->props.values.crtc_w, (uint32_t)fb->buffer->size.x);
+-    add(plane->id, plane->props.values.crtc_h, (uint32_t)fb->buffer->size.y);
++    static const auto TOFIXED = [](double val) -> uint64_t { return std::llround(val * (1 << 16)); };
++
++    add(plane->id, plane->props.values.src_x, TOFIXED(SOURCE.x));
++    add(plane->id, plane->props.values.src_y, TOFIXED(SOURCE.y));
++    add(plane->id, plane->props.values.src_w, TOFIXED(SOURCE.width));
++    add(plane->id, plane->props.values.src_h, TOFIXED(SOURCE.height));
++    add(plane->id, plane->props.values.crtc_w, (uint32_t)DESTINATION.width);
++    add(plane->id, plane->props.values.crtc_h, (uint32_t)DESTINATION.height);
+     add(plane->id, plane->props.values.fb_id, fb->id);
+     add(plane->id, plane->props.values.crtc_id, crtc);
+ 
+-    if (plane->props.values.color_range) {
++    if (view.colorEncoding != AQ_OUTPUT_COLOR_ENCODING_AUTO) {
++        uint32_t encodingVal = UINT32_MAX;
++        switch (view.colorEncoding) {
++            case AQ_OUTPUT_COLOR_ENCODING_BT601: encodingVal = plane->colorEncoding.values.BT601; break;
++            case AQ_OUTPUT_COLOR_ENCODING_BT709: encodingVal = plane->colorEncoding.values.BT709; break;
++            case AQ_OUTPUT_COLOR_ENCODING_BT2020: encodingVal = plane->colorEncoding.values.BT2020; break;
++            case AQ_OUTPUT_COLOR_ENCODING_AUTO: break;
++        }
++
++        // the colors would be wrong
++        if (!plane->props.values.color_encoding || encodingVal == UINT32_MAX) {
++            backend->log(AQ_LOG_DEBUG, std::format("atomic planeProps: plane {} doesn't support the requested color encoding", plane->id));
++            failed = true;
++            return;
++        }
++
++        add(plane->id, plane->props.values.color_encoding, encodingVal);
++    }
++
++    if (view.colorRange != AQ_OUTPUT_COLOR_RANGE_AUTO) {
++        if (!plane->props.values.color_range) {
++            backend->log(AQ_LOG_DEBUG, std::format("atomic planeProps: plane {} doesn't support the requested color range", plane->id));
++            failed = true;
++            return;
++        }
++
++        add(plane->id, plane->props.values.color_range,
++            view.colorRange == AQ_OUTPUT_COLOR_RANGE_FULL ? plane->colorRange.values.Full_YCbCr : plane->colorRange.values.Limited_YCbCr);
++    } else if (plane->props.values.color_range) {
+         std::optional<uint32_t> rangeVal;
+         switch (colorRange) {
+             case AQ_OUTPUT_COLOR_RANGE_FULL: rangeVal = plane->colorRange.values.Full_YCbCr; break;
+@@ -212,7 +247,7 @@ void Aquamarine::CDRMAtomicRequest::planeProps(Hyprutils::Memory::CSharedPointer
+             add(plane->id, plane->props.values.color_range, *rangeVal);
+     }
+ 
+-    planePropsPos(plane, pos);
++    planePropsPos(plane, DESTINATION.pos());
+ }
+ 
+ void Aquamarine::CDRMAtomicRequest::planePropsPos(Hyprutils::Memory::CSharedPointer<SDRMPlane> plane, Hyprutils::Math::Vector2D pos) {
+@@ -267,7 +302,11 @@ void Aquamarine::CDRMAtomicRequest::addConnector(Hyprutils::Memory::CSharedPoint
+ 
+         // Setup HDR
+         if (connector->props.values.max_bpc && connector->maxBpcBounds.at(0) && connector->maxBpcBounds.at(1) && !connector->maxBpcFailed) {
+-            newMaxBpc = getMaxBPC(connector->maxBpcBounds.at(0), connector->maxBpcBounds.at(1), data.mainFB->buffer->dmabuf().format);
++            const auto FORMAT = data.mainFB->buffer->dmabuf().format;
++            // the plane converts YCbCr to RGB, so a video says nothing about the depth to drive the display at.
++            // Following it would needlessly retrain the link whenever one goes on or off scanout.
++            newMaxBpc =
++                isFormatYCbCr(FORMAT) && connector->atomic.maxBpc ? connector->atomic.maxBpc : getMaxBPC(connector->maxBpcBounds.at(0), connector->maxBpcBounds.at(1), FORMAT);
+             if (forceConnProps || connector->atomic.maxBpc != newMaxBpc) {
+                 add(connector->id, connector->props.values.max_bpc, newMaxBpc);
+                 maxBpcEmitted = true;
+@@ -320,7 +359,7 @@ void Aquamarine::CDRMAtomicRequest::addConnector(Hyprutils::Memory::CSharedPoint
+         if (connector->crtc->props.values.vrr_enabled)
+             add(connector->crtc->id, connector->crtc->props.values.vrr_enabled, (uint64_t)STATE.adaptiveSync);
+ 
+-        planeProps(connector->crtc->primary, data.mainFB, connector->crtc->id, {}, STATE.colorRange);
++        planeProps(connector->crtc->primary, data.mainFB, connector->crtc->id, {}, STATE.colorRange, STATE.bufferView);
+ 
+         if (connector->output->supportsExplicit && (data.committed & COutputState::AQ_OUTPUT_STATE_EXPLICIT_IN_FENCE) && STATE.explicitInFence >= 0)
+             add(connector->crtc->primary->id, connector->crtc->primary->props.values.in_fence_fd, STATE.explicitInFence);
+@@ -611,8 +650,10 @@ bool Aquamarine::CDRMAtomicImpl::prepareConnector(Hyprutils::Memory::CSharedPoin
+         if (data.damage.empty())
+             data.atomic.fbDamage = 0;
+         else {
+-            TRACE(connector->backend->backend->log(AQ_LOG_TRACE, std::format("atomic drm: clipping damage to pixel size {}", MODE->pixelSize)));
+-            std::vector<pixman_box32_t> rects = data.damage.copy().intersect(CBox{{}, MODE->pixelSize}).getRects();
++            // damage is in buffer coordinates, which are only the same as the mode's when the buffer isn't scaled
++            const auto BOUNDS = data.mainFB && !STATE.bufferView.isDefault() ? data.mainFB->buffer->size : MODE->pixelSize;
++            TRACE(connector->backend->backend->log(AQ_LOG_TRACE, std::format("atomic drm: clipping damage to pixel size {}", BOUNDS)));
++            std::vector<pixman_box32_t> rects = data.damage.copy().intersect(CBox{{}, BOUNDS}).getRects();
+             if (drmModeCreatePropertyBlob(connector->backend->gpu->fd, rects.data(), sizeof(pixman_box32_t) * rects.size(), &data.atomic.fbDamage)) {
+                 connector->backend->backend->log(AQ_LOG_ERROR, "atomic drm: failed to create a damage blob");
+                 return false;
+diff --git a/src/include/FormatUtils.hpp b/src/include/FormatUtils.hpp
+index 75c8733..d442ee1 100644
+--- a/src/include/FormatUtils.hpp
++++ b/src/include/FormatUtils.hpp
+@@ -4,4 +4,5 @@
+ #include <cstdint>
+ 
+ std::string fourccToName(uint32_t drmFormat);
++bool        isFormatYCbCr(uint32_t drmFormat);
+ std::string drmModifierToName(uint64_t drmModifier);
+diff --git a/src/output/Output.cpp b/src/output/Output.cpp
+index bf2e73d..a591444 100644
+--- a/src/output/Output.cpp
++++ b/src/output/Output.cpp
+@@ -208,10 +208,15 @@ void Aquamarine::COutputState::setFormat(uint32_t drmFormat) {
+ }
+ 
+ void Aquamarine::COutputState::setBuffer(Hyprutils::Memory::CSharedPointer<IBuffer> buffer) {
+-    internalState.buffer = buffer;
++    internalState.buffer     = buffer;
++    internalState.bufferView = {};
+     markCommitted(AQ_OUTPUT_STATE_BUFFER);
+ }
+ 
++void Aquamarine::COutputState::setBufferView(const SOutputBufferView& view) {
++    internalState.bufferView = view;
++}
++
+ void Aquamarine::COutputState::setExplicitInFence(int32_t fenceFD) {
+     internalState.explicitInFence = fenceFD;
+     markCommitted(AQ_OUTPUT_STATE_EXPLICIT_IN_FENCE);
+diff --git a/src/utils/FormatUtils.cpp b/src/utils/FormatUtils.cpp
+index 2941042..1ab114f 100644
+--- a/src/utils/FormatUtils.cpp
++++ b/src/utils/FormatUtils.cpp
+@@ -16,3 +16,39 @@ std::string drmModifierToName(uint64_t drmModifier) {
+     free(n); // NOLINT(cppcoreguidelines-no-malloc,-warnings-as-errors)
+     return name;
+ }
++
++bool isFormatYCbCr(uint32_t drmFormat) {
++    switch (drmFormat) {
++        case DRM_FORMAT_YUYV:
++        case DRM_FORMAT_YVYU:
++        case DRM_FORMAT_UYVY:
++        case DRM_FORMAT_VYUY:
++        case DRM_FORMAT_AYUV:
++        case DRM_FORMAT_XYUV8888:
++        case DRM_FORMAT_Y210:
++        case DRM_FORMAT_Y212:
++        case DRM_FORMAT_Y216:
++        case DRM_FORMAT_Y410:
++        case DRM_FORMAT_Y412:
++        case DRM_FORMAT_Y416:
++        case DRM_FORMAT_NV12:
++        case DRM_FORMAT_NV21:
++        case DRM_FORMAT_NV16:
++        case DRM_FORMAT_NV61:
++        case DRM_FORMAT_NV24:
++        case DRM_FORMAT_NV42:
++        case DRM_FORMAT_NV15:
++        case DRM_FORMAT_P010:
++        case DRM_FORMAT_P012:
++        case DRM_FORMAT_P016:
++        case DRM_FORMAT_P030:
++        case DRM_FORMAT_P210:
++        case DRM_FORMAT_YUV420:
++        case DRM_FORMAT_YVU420:
++        case DRM_FORMAT_YUV422:
++        case DRM_FORMAT_YVU422:
++        case DRM_FORMAT_YUV444:
++        case DRM_FORMAT_YVU444: return true;
++        default: return false;
++    }
++}
+diff --git a/tests/Output.cpp b/tests/Output.cpp
+index 5db4b7f..5b844b3 100644
+--- a/tests/Output.cpp
++++ b/tests/Output.cpp
+@@ -130,6 +130,23 @@ int main() {
+     EXPECT(!!(outputState.state().committed & COutputState::AQ_OUTPUT_STATE_FORMAT), false);
+     EXPECT(!!(outputState.state().committed & COutputState::AQ_OUTPUT_STATE_ADAPTIVE_SYNC), true);
+ 
++    // a view belongs to its buffer
++    const SOutputBufferView VIEW = {
++        .source        = {0, 0, 1920, 1080},
++        .destination   = {0, 132, 3024, 1701},
++        .colorEncoding = AQ_OUTPUT_COLOR_ENCODING_BT709,
++        .colorRange    = AQ_OUTPUT_COLOR_RANGE_LIMITED,
++    };
++    COutputState viewState;
++    EXPECT(viewState.state().bufferView.isDefault(), true);
++    viewState.setBuffer(nullptr);
++    viewState.setBufferView(VIEW);
++    EXPECT(viewState.state().bufferView == VIEW, true);
++    EXPECT(viewState.state().bufferView.isDefault(), false);
++    EXPECT(viewState.snapshot().state().bufferView == VIEW, true);
++    viewState.setBuffer(nullptr);
++    EXPECT(viewState.state().bufferView.isDefault(), true);
++
+     int pipeFDs[2] = {-1, -1};
+     EXPECT(pipe(pipeFDs), 0);
+     if (pipeFDs[0] >= 0) {
